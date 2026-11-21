@@ -349,10 +349,16 @@ async function generateAndRead() {
   assert.equal(result.statusCode, 200, result.body);
   assert.ok(!result.body.includes('"type":"error"'), result.body);
   const sent = prompts.at(-1)!;
-  const block = sent.find((message) => message.content.includes("recalled fragments"));
+  // Memories go after the chat history, so they can share the newest message with it: only the memories part of
+  // that message is the block, and the history before it still counts as sent.
+  const blockMessage = sent.find((message) => message.content.includes("recalled fragments"));
+  const blockStart = blockMessage ? Math.max(0, blockMessage.content.search(/<memories>/i)) : 0;
+  const block = blockMessage ? { ...blockMessage, content: blockMessage.content.slice(blockStart) } : undefined;
   const markers = (text: string) => new Set([...text.matchAll(/HISTORY_(\d+)_/g)].map((match) => Number(match[1])));
   const historyMarkers = new Set(
-    sent.filter((message) => message !== block).flatMap((message) => [...markers(message.content)]),
+    sent.flatMap((message) => [
+      ...markers(message === blockMessage ? message.content.slice(0, blockStart) : message.content),
+    ]),
   );
   // Remove the reply this generation saved, so every case starts from the same chat.
   const saved = (await chats.listMessages(chat!.id)).at(-1)!;

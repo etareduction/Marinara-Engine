@@ -1,19 +1,39 @@
-import type { WrapFormat } from "@marinara-engine/shared";
+import { sliceTextToTokenBudget, type WrapFormat } from "@marinara-engine/shared";
 
 import type { DB } from "../../db/connection.js";
 import { logger } from "../../lib/logger.js";
 import { insertAfterHistory } from "../lorebook/prompt-injector.js";
-import { recallMemories } from "../memory-recall.js";
-import type { MemoryRecallEmbeddingSource } from "../memory-recall.js";
+import { chunkCoversSentMessage, recallMemories } from "../memory-recall.js";
+import type { MemoryRecallEmbeddingSource, RecalledMemory } from "../memory-recall.js";
 import { wrapContent } from "../prompt/format-engine.js";
 import { sanitizePromptLeaf } from "../prompt/prompt-escaping.js";
-import { packRecalledMemories } from "./memory-recall-pack.js";
+import { memoryRecallBudgetTokens, packRecalledMemories } from "./memory-recall-pack.js";
 
 type PromptMessage = {
   role: "system" | "user" | "assistant";
   content: string;
   contextKind?: "prompt" | "history" | "injection";
 };
+
+/** A prompt message as generation holds it: chat history is marked `contextKind: "history"` and carries its id. */
+export type MemoryRecallWindowMessage = PromptMessage & {
+  id?: string | null;
+  contextKind?: "prompt" | "history" | "injection";
+};
+
+/**
+ * What recall needs to leave out the messages the request already sends. Without it, recall searches the whole chat.
+ */
+export interface MemoryRecallPromptWindow<T extends MemoryRecallWindowMessage> {
+  /** The prompt so far. When memories are added, the oldest history they make room for is removed from it. */
+  prompt: T[];
+  /** When each chat message was created, by message id. */
+  messageCreatedAt: ReadonlyMap<string, string>;
+  /** The context fit the request gets (same window, reply space and estimate): what it keeps of `messages`. */
+  fit(messages: T[]): ReadonlyArray<{ contextKind?: string }>;
+  /** Told which history messages recall removed from `prompt`, so the request can still report them as not sent. */
+  onHistoryLeftOut?(messages: T[]): void;
+}
 
 export function buildMemoryRecallBlock(
   lines: string[],
@@ -30,7 +50,38 @@ export function buildMemoryRecallBlock(
   return wrapContent(content, "Memories", wrapFormat);
 }
 
-export async function injectMemoryRecallContext({
+/**
+ * Fit the prompt with `block` added where memories go, as the request will be fitted. The fit drops history oldest
+ * first, so the history it keeps is the newest part. Returns how many history messages it drops and when the
+ * messages it keeps were created.
+ */
+function measureSentHistory<T extends MemoryRecallWindowMessage>(
+  window: MemoryRecallPromptWindow<T>,
+  block: string,
+): { droppedHistory: number; sentTimes: string[] } {
+  const history = window.prompt.filter((message) => message.contextKind === "history");
+  const probe = [...window.prompt];
+  insertAfterHistory(probe, { role: "system", content: block, contextKind: "injection" } as T);
+  const keptHistory = window.fit(probe).filter((message) => message.contextKind === "history").length;
+  const droppedHistory = Math.max(0, history.length - keptHistory);
+  const sentTimes = history.slice(droppedHistory).flatMap((message) => {
+    const createdAt = message.id ? window.messageCreatedAt.get(message.id) : undefined;
+    return createdAt ? [createdAt] : [];
+  });
+  return { droppedHistory, sentTimes: sentTimes.sort() };
+}
+
+function removeOldestHistory<T extends MemoryRecallWindowMessage>(messages: T[], count: number): T[] {
+  const removed: T[] = [];
+  while (removed.length < count) {
+    const index = messages.findIndex((message) => message.contextKind === "history");
+    if (index < 0) break;
+    removed.push(...messages.splice(index, 1));
+  }
+  return removed;
+}
+
+export async function injectMemoryRecallContext<T extends MemoryRecallWindowMessage = MemoryRecallWindowMessage>({
   db,
   messages,
   currentInputMessages,
@@ -38,6 +89,7 @@ export async function injectMemoryRecallContext({
   embeddingSource,
   excludeFromMessageAt,
   contextLimit,
+  promptWindow,
   sendProgress,
   signal,
   resolveMacros,
@@ -50,6 +102,8 @@ export async function injectMemoryRecallContext({
   embeddingSource: MemoryRecallEmbeddingSource | null;
   excludeFromMessageAt?: string | null;
   contextLimit: number | undefined;
+  /** Recall only messages this prompt will not send. Omit to search the whole chat. */
+  promptWindow?: MemoryRecallPromptWindow<T>;
   sendProgress(phase: string): void;
   signal?: AbortSignal;
   resolveMacros?: (value: string) => string;
@@ -61,10 +115,21 @@ export async function injectMemoryRecallContext({
     const lastUserMsg = [...currentInputMessages].reverse().find((message) => message.role === "user");
     if (!lastUserMsg?.content?.trim()) return [];
 
+    // Memories take room, so measure the history that still fits once a full block is in. The messages that make
+    // way for it can then be recalled too.
+    const budgetTokens = memoryRecallBudgetTokens(contextLimit);
+    const reservedWindow = promptWindow
+      ? measureSentHistory(
+          promptWindow,
+          buildMemoryRecallBlock([sliceTextToTokenBudget("x".repeat(budgetTokens * 8), budgetTokens)], wrapFormat),
+        )
+      : null;
+
     const recalled = await recallMemories(db, lastUserMsg.content, [chatId], {
       embeddingSource,
       excludeFromMessageAt,
       signal,
+      ...(reservedWindow ? { sentMessages: { chatId, times: reservedWindow.sentTimes } } : {}),
     });
     if (recalled.length === 0) return [];
 
@@ -74,20 +139,55 @@ export async function injectMemoryRecallContext({
       return [];
     }
 
-    const resolvedLines = resolveMacros ? packedRecall.lines.map((line) => resolveMacros(line)) : packedRecall.lines;
-    const memoriesBlock = buildMemoryRecallBlock(resolvedLines, wrapFormat);
-
-    logger.debug(
-      "[memory-recall] Injecting %d/%d recalled memories (~%d/%d tokens)%s",
-      packedRecall.lines.length,
-      recalled.length,
-      packedRecall.estimatedTokens,
-      packedRecall.budgetTokens,
-      packedRecall.trimmed ? " after trimming" : "",
+    // Packing keeps memories in rank order and stops at the first that does not fit, so line i is recalled[i].
+    let selected: Array<{ line: string; memory: RecalledMemory }> = packedRecall.lines.map((line, index) => ({
+      line: resolveMacros ? resolveMacros(line) : line,
+      memory: recalled[index]!,
+    }));
+    let memoriesBlock = buildMemoryRecallBlock(
+      selected.map(({ line }) => line),
+      wrapFormat,
     );
 
+    let droppedHistory = 0;
+    if (promptWindow) {
+      // The block is usually smaller than the room reserved for it, so more history fits. Leave out any memory that
+      // history now covers. Each pass only removes memories, so the block shrinks until nothing changes.
+      for (;;) {
+        const settled = measureSentHistory(promptWindow, memoriesBlock);
+        const kept = selected.filter(
+          ({ memory }) => memory.imported || !chunkCoversSentMessage(memory, settled.sentTimes),
+        );
+        if (kept.length === selected.length) {
+          droppedHistory = settled.droppedHistory;
+          break;
+        }
+        selected = kept;
+        if (selected.length === 0) return [];
+        memoriesBlock = buildMemoryRecallBlock(
+          selected.map(({ line }) => line),
+          wrapFormat,
+        );
+      }
+    }
+
+    logger.debug(
+      "[memory-recall] Injecting %d/%d recalled memories (budget %d tokens)%s%s",
+      selected.length,
+      recalled.length,
+      packedRecall.budgetTokens,
+      packedRecall.trimmed ? " after trimming" : "",
+      promptWindow ? `, leaving out ${droppedHistory} older history message(s)` : "",
+    );
+
+    // The request's own fit would drop the same history. Dropping it now keeps it out even if the prompt later
+    // shrinks, so a recalled message is never also sent as history.
+    if (promptWindow) {
+      const leftOut = removeOldestHistory(promptWindow.prompt, droppedHistory);
+      if (leftOut.length > 0) promptWindow.onHistoryLeftOut?.(leftOut);
+    }
     insertAfterHistory(messages, { role: "system", content: memoriesBlock, contextKind: "injection" });
-    return resolvedLines;
+    return selected.map(({ line }) => line);
   } catch (err) {
     logger.error(err, "[memory-recall] Recall failed, skipping");
     return [];

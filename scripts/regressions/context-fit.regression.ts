@@ -115,4 +115,34 @@ const roomyStable = fitMessagesToContext(growingChat(10), {
 });
 assert.equal(roomyStable.trimmed, false, "a stable cut drops nothing while the chat fits");
 
+// A long chat far over its window keeps exactly the newest messages that fit, and fitting it stays quick. The fit
+// used to recount the whole prompt after every message it dropped: over a minute for this chat. Memory Recall runs
+// the same fit to learn which messages a request will send.
+const longChat: ChatMessage[] = [
+  { role: "system", content: filler(2000) },
+  ...Array.from({ length: 2000 }, (_, index): ChatMessage => ({
+    role: index % 2 ? "assistant" : "user",
+    content: `M${index} ${filler(250)}`,
+    contextKind: "history",
+  })),
+];
+const fitStartedAt = performance.now();
+const longFit = fitMessagesToContext(longChat, { maxContext: 128_000, maxTokens: 1024 });
+const fitMs = performance.now() - fitStartedAt;
+const keptHistory = longFit.messages.filter((message) => message.contextKind === "history");
+assert.ok(keptHistory.length > 0 && keptHistory.length < 2000);
+assert.deepEqual(
+  keptHistory.map((message) => message.content),
+  longChat.slice(-keptHistory.length).map((message) => message.content),
+  "the newest messages stay, in order",
+);
+assert.equal(longFit.estimatedTokensAfter, estimateMessagesTokens(longFit.messages), "the running total is exact");
+assert.ok(longFit.estimatedTokensAfter <= longFit.inputBudget!);
+assert.ok(
+  longFit.estimatedTokensAfter + estimateMessagesTokens([longChat[longChat.length - keptHistory.length - 1]!]) >
+    longFit.inputBudget!,
+  "the next older message would not have fit",
+);
+assert.ok(fitMs < 10_000, `fitting a long chat took ${Math.round(fitMs)} ms`);
+
 process.stdout.write("Context fit regression passed.\n");

@@ -19,7 +19,7 @@ Some commands run in your browser and cost nothing. Others ask the model to writ
 
 Slash commands work in the Conversation and Roleplay message boxes. In Game, only a bare `/illustrate` (or `/ill`) with no range or prompt works, and only when Game illustrations are set up with an image account. Anything else that starts with a slash is sent as normal text. In Roleplay and Conversation, the commands `/illustrate`, `/selfie` and `/video` need the Illustrator agent and appear only when it is installed.
 
-Several commands use message numbers. Marinara counts from the first message in the chat as number 1. `/goto`, `/hide` and `/unhide` use these numbers. **Show message numbers** displays them. See [Message Actions](messages.md#message-display-toggles).
+Several commands use message numbers. Marinara counts from the first message in the chat as number 1. `/goto`, `/hide`, `/unhide` and `/rewrite` use these numbers. **Show message numbers** displays them. See [Message Actions](messages.md#message-display-toggles).
 
 ## Chat and message commands
 
@@ -33,6 +33,7 @@ These work in Conversation and Roleplay.
 | `/goto` | Scrolls the chat to a message number. Also `/jump`, `/scroll`. Format: `/goto [number]`. |
 | `/hide` | Hides messages from the model on future turns. Format: `/hide [range] [name (optional)]`. |
 | `/unhide` | Puts globally hidden messages back. Format: `/unhide [range]`. |
+| `/rewrite` | Rewrites recent messages to follow your instruction. Each rewrite becomes a new swipe. Format: `/rewrite [count or range (optional)] [instruction]`. |
 | `/sys` | Adds a system message. It shows in the chat and steers the model, but no character speaks it. Also `/system`. Format: `/sys [message]`. |
 | `/macros` | Lists prompt macros such as `{{user}}` and `{{char}}`. Also `/macro`. |
 | `/remind` | Sets a timer, then posts a reminder in the chat. Also `/reminder`, `/timer`. Format: `/remind [time] [message]`. |
@@ -57,6 +58,28 @@ In Roleplay, add a character name after the range to hide the messages only from
 Quote names that contain spaces. The older name-first forms such as `/hide Maukie 3-8` still work. If a name matches several characters, use the full name. Quote numeric names to tell them from message numbers, such as `/hide 1 "123"`. To review or undo character-specific hiding, use the message's **Hide from AI** avatar chooser in a group Roleplay chat, or **Unhide from AI** in a one-character chat. `/unhide` restores global hiding only.
 
 `/remind` takes a time with `h` (hours), `m` (minutes) or `s` (seconds), then a message. The reminder lives in your browser session, so keep the tab open until it fires.
+
+### Rewrite recent messages
+
+`/rewrite` has the chat's model rewrite messages that are already in the chat, for example to change a character's mood or move a scene. Put a number first to rewrite that many recent messages, or a range of message numbers. With no number, it rewrites the last message.
+
+```text
+/rewrite 10 make her colder and more suspicious
+/rewrite 12-20 move the scene to night
+/rewrite add more description
+```
+
+1. Type `/rewrite`, the number or range, and your instruction.
+2. Send it. A notice shows "Rewriting message 1 of 10…" and counts up as each message is done.
+3. To stop early, click **Stop** in the notice. The message being rewritten finishes first.
+
+Marinara rewrites one message at a time, oldest first, so each one follows the messages rewritten before it. It rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages per command. It does not work in Game Mode.
+
+Each rewrite becomes a new swipe on its message, and the original stays one swipe back. To return to the original, click **Previous swipe** on that message. See [Swipes](messages.md#swipes-alternate-replies).
+
+For each message, the model reads your instruction, the message and up to 30 earlier messages. Messages hidden from the AI are left out. It does not read character cards, lorebooks or your preset. Each message is a separate request to the model and uses tokens.
+
+If it did not work: "Wait for the current reply to finish" means a reply is still being written. Wait for it, then send `/rewrite` again.
 
 ## Story and roleplay commands
 

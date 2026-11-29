@@ -653,6 +653,139 @@ function parseMessageIndices(input: string): number[] | null {
   return indices.size > 0 ? Array.from(indices).sort((a, b) => a - b) : null;
 }
 
+// ── /rewrite ────────────────
+
+/** The most messages one /rewrite rewrites, one model call each. */
+export const MAX_REWRITE_MESSAGES = 50;
+const REWRITABLE_MESSAGE_ROLES = new Set(["user", "assistant", "narrator"]);
+/** Chats with a /rewrite running, so a second one waits for it. */
+const rewritingChatIds = new Set<string>();
+
+export type RewriteTarget = { kind: "last"; count: number } | { kind: "range"; start: number; end: number };
+
+/**
+ * `/rewrite 10 colder` rewrites the last 10 messages, `/rewrite 12-20 colder` messages 12 to 20 (the numbers /hide
+ * and /goto use), and `/rewrite colder` the last message. Null without an instruction.
+ */
+export function parseRewriteArguments(input: string): { target: RewriteTarget; instruction: string } | null {
+  const trimmed = input.trim();
+  const range = trimmed.match(/^(\d+)\s*-\s*(\d+)\s+([\s\S]+)$/u);
+  if (range) {
+    const start = Number.parseInt(range[1]!, 10);
+    const end = Number.parseInt(range[2]!, 10);
+    if (start < 1 || end < 1) return null;
+    return {
+      target: { kind: "range", start: Math.min(start, end), end: Math.max(start, end) },
+      instruction: range[3]!.trim(),
+    };
+  }
+  const count = trimmed.match(/^(\d+)\s+([\s\S]+)$/u);
+  if (count) {
+    const value = Number.parseInt(count[1]!, 10);
+    return value >= 1 ? { target: { kind: "last", count: value }, instruction: count[2]!.trim() } : null;
+  }
+  if (!trimmed || /^\d+(\s*-\s*\d+)?$/u.test(trimmed)) return null;
+  return { target: { kind: "last", count: 1 }, instruction: trimmed };
+}
+
+/** The ids of the user and AI messages a /rewrite target covers, oldest first. System messages are skipped. */
+export function selectRewriteMessageIds(
+  messages: ReadonlyArray<{ id: string; role: string }>,
+  target: RewriteTarget,
+): { ids: string[] } | { outOfRange: number } {
+  if (target.kind === "range") {
+    if (target.end > messages.length) return { outOfRange: target.end };
+    return {
+      ids: messages
+        .slice(target.start - 1, target.end)
+        .filter((message) => REWRITABLE_MESSAGE_ROLES.has(message.role))
+        .map((message) => message.id),
+    };
+  }
+  const rewritable = messages.filter((message) => REWRITABLE_MESSAGE_ROLES.has(message.role));
+  return { ids: rewritable.slice(-target.count).map((message) => message.id) };
+}
+
+/** Rewrites the messages a /rewrite covers, one at a time, with a progress notice that can stop it. */
+async function rewriteChatMessages(
+  parsed: NonNullable<ReturnType<typeof parseRewriteArguments>>,
+  ctx: SlashCommandContext,
+): Promise<SlashCommandResult> {
+  const messages: Array<{ id: string; role: string }> = await api.get(`/chats/${ctx.chatId}/messages`);
+  const selection = selectRewriteMessageIds(messages, parsed.target);
+  if ("outOfRange" in selection) {
+    return {
+      handled: true,
+      feedback: await translateSlash("ui.chat.slash.messageOutOfRange", {
+        index: selection.outOfRange,
+        total: messages.length,
+      }),
+    };
+  }
+  const ids = selection.ids;
+  if (ids.length === 0) return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.nothing") };
+  if (ids.length > MAX_REWRITE_MESSAGES) {
+    return {
+      handled: true,
+      feedback: await translateSlash("ui.chat.slash.rewrite.tooMany", { max: MAX_REWRITE_MESSAGES }),
+    };
+  }
+
+  let stopRequested = false;
+  const total = ids.length;
+  const stopLabel = await translateSlash("ui.chat.slash.rewrite.stop");
+  const stoppingText = await translateSlash("ui.chat.slash.rewrite.stopping");
+  const toastId = toast.loading(await translateSlash("ui.chat.slash.rewrite.progress", { current: 1, total }));
+  const showProgress = async (current: number) => {
+    if (stopRequested) return;
+    toast.loading(await translateSlash("ui.chat.slash.rewrite.progress", { current, total }), {
+      id: toastId,
+      action: {
+        label: stopLabel,
+        onClick: (event) => {
+          // Keep the toast open: it reports when the current message is done.
+          event.preventDefault();
+          stopRequested = true;
+          toast.loading(stoppingText, { id: toastId, action: undefined });
+        },
+      },
+    });
+  };
+
+  let done = 0;
+  try {
+    for (const id of ids) {
+      if (stopRequested) break;
+      await showProgress(done + 1);
+      await api.post(`/chats/${ctx.chatId}/messages/${id}/rewrite`, {
+        instruction: parsed.instruction,
+        debugMode: useUIStore.getState().debugMode,
+      });
+      done += 1;
+      // Show each rewrite as it lands.
+      ctx.invalidate();
+    }
+    toast.dismiss(toastId);
+    if (done < total) {
+      toast.info(await translateSlash("ui.chat.slash.rewrite.stopped", { count: done, total }));
+    } else {
+      toast.success(await translateSlash("ui.chat.slash.rewrite.done", { count: done }));
+    }
+  } catch (error) {
+    toast.dismiss(toastId);
+    toast.error(
+      await translateSlash("ui.chat.slash.rewrite.failed", {
+        count: done,
+        total,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  } finally {
+    ctx.invalidate();
+  }
+  return { handled: true };
+}
+
 type TargetedHideParseResult =
   | { kind: "global"; indices: number[] }
   | { kind: "targeted"; character: { id: string; name: string }; indices: number[] }
@@ -1603,6 +1736,29 @@ const COMMANDS: SlashCommand[] = [
         useGalleryStore.getState().setChatGeneratingVideo(ctx.chatId, false);
       }
       return { handled: true };
+    },
+  },
+  {
+    name: "rewrite",
+    description: "Rewrite recent messages with an instruction. Each original stays as the message's previous swipe",
+    usage: "/rewrite [count or range (optional)] [instruction]",
+    local: true,
+    async execute(args, ctx) {
+      const parsed = parseRewriteArguments(args);
+      if (!parsed) return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.usage") };
+      if (rewritingChatIds.has(ctx.chatId)) {
+        return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.alreadyRunning") };
+      }
+      if (useChatStore.getState().abortControllers.has(ctx.chatId)) {
+        return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.busy") };
+      }
+
+      rewritingChatIds.add(ctx.chatId);
+      try {
+        return await rewriteChatMessages(parsed, ctx);
+      } finally {
+        rewritingChatIds.delete(ctx.chatId);
+      }
     },
   },
   {

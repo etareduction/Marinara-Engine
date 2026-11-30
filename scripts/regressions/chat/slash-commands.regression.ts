@@ -93,19 +93,28 @@ assert.equal(
   false,
 );
 
-// /rewrite: a leading number is a count of recent messages, a leading range uses message numbers, and no number means
-// the last message. A number or range alone has no instruction.
+// /rewrite: a leading number is a count of recent messages, a leading range uses message numbers, no number lets
+// the model pick, and "undo" alone takes the latest rewrite back. A number or range alone has no instruction.
 assert.deepEqual(parseRewriteArguments("10 make her colder"), {
+  kind: "rewrite",
   target: { kind: "last", count: 10 },
   instruction: "make her colder",
 });
 assert.deepEqual(parseRewriteArguments(" 20-12  move it to night "), {
+  kind: "rewrite",
   target: { kind: "range", start: 12, end: 20 },
   instruction: "move it to night",
 });
 assert.deepEqual(parseRewriteArguments("add more description"), {
-  target: { kind: "last", count: 1 },
+  kind: "rewrite",
+  target: { kind: "auto" },
   instruction: "add more description",
+});
+assert.deepEqual(parseRewriteArguments(" Undo "), { kind: "undo" });
+assert.deepEqual(parseRewriteArguments("undo the fight"), {
+  kind: "rewrite",
+  target: { kind: "auto" },
+  instruction: "undo the fight",
 });
 for (const usage of ["", "  ", "10", "3-8", "0 colder", "0-4 colder"]) {
   assert.equal(parseRewriteArguments(usage), null, `"${usage}" is a usage error`);
@@ -124,4 +133,4 @@ assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "last", count: 99 
 assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "range", start: 2, end: 4 }), { ids: ["m2", "m4"] });
 assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "range", start: 4, end: 6 }), { outOfRange: 6 });
 assert.equal(matchSlashCommand("/rewrite 5 shorter", { mode: "roleplay" })?.command.name, "rewrite");
-assert.equal(matchSlashCommand("/rewrite 5 shorter", { mode: "conversation" })?.command.name, "rewrite");
+assert.equal(matchSlashCommand("/rewrite 5 shorter", { mode: "conversation" }), null, "/rewrite is Roleplay only");

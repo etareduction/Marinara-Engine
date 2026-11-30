@@ -66,7 +66,7 @@ System messages, such as a "joined the chat" line, delete with one click and no 
 
 ## Swipes: alternate replies
 
-A swipe is one version of an AI reply. One message can hold several, so you can compare answers and keep the one you like. A swipe control appears once a message has two or more. It shows the active swipe and the total, such as "2/4". A message rewritten with [`/rewrite`](slash-commands.md#rewrite-recent-messages) gets swipes too, including your own messages.
+A swipe is one version of an AI reply. One message can hold several, so you can compare answers and keep the one you like. A swipe control appears once a message has two or more. It shows the active swipe and the total, such as "2/4". A message rewritten with [`/rewrite`](slash-commands.md#rewrite-messages) gets swipes too, including your own messages.
 
 - **Previous swipe** and **Next swipe** step through the swipes.
 - The number box jumps to a swipe. Type a number and press <kbd>Enter</kbd>. Its label is **Jump to swipe 1-N**.

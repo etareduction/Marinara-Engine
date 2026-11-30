@@ -7,12 +7,12 @@ type PromptPreviewBody = {
   error?: string;
 };
 
-/** Reuse the read-only generation assembly for preview entry points, including its audience and budget checks. */
-export async function forwardPromptPreview(
-  app: FastifyInstance,
-  request: FastifyRequest,
-  payload: Record<string, unknown>,
-): Promise<{ statusCode: number; body: PromptPreviewBody }> {
+/**
+ * Call POST /api/generate/dryRun from inside another route, as the same visitor. The outer route has already passed
+ * CSRF and access checks; the hop keeps the visitor's own session headers and drops the ones that describe a proxied
+ * remote request.
+ */
+export async function forwardDryRun(app: FastifyInstance, request: FastifyRequest, payload: Record<string, unknown>) {
   const headers: Record<string, string | string[] | undefined> = {
     ...request.headers,
     "content-type": "application/json",
@@ -26,21 +26,30 @@ export async function forwardPromptPreview(
   delete headers.origin;
   delete headers.referer;
   delete headers["sec-fetch-site"];
-  const response = await app.inject({
+  return app.inject({
     method: "POST",
     url: "/api/generate/dryRun",
     // The outer route already authorized this read. A synthetic remote socket cannot reproduce Tailscale's local interface.
     remoteAddress: "127.0.0.1",
     headers,
-    payload: {
-      ...payload,
-      returnPrompt: true,
-      streaming: false,
-      wrapLastMessage: true,
-      injectLorebook: true,
-      injectTrackers: true,
-      injectChatSummary: true,
-    },
+    payload,
+  });
+}
+
+/** Reuse the read-only generation assembly for preview entry points, including its audience and budget checks. */
+export async function forwardPromptPreview(
+  app: FastifyInstance,
+  request: FastifyRequest,
+  payload: Record<string, unknown>,
+): Promise<{ statusCode: number; body: PromptPreviewBody }> {
+  const response = await forwardDryRun(app, request, {
+    ...payload,
+    returnPrompt: true,
+    streaming: false,
+    wrapLastMessage: true,
+    injectLorebook: true,
+    injectTrackers: true,
+    injectChatSummary: true,
   });
   try {
     return {

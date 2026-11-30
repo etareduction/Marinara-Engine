@@ -33,7 +33,6 @@ These work in Conversation and Roleplay.
 | `/goto` | Scrolls the chat to a message number. Also `/jump`, `/scroll`. Format: `/goto [number]`. |
 | `/hide` | Hides messages from the model on future turns. Format: `/hide [range] [name (optional)]`. |
 | `/unhide` | Puts globally hidden messages back. Format: `/unhide [range]`. |
-| `/rewrite` | Rewrites recent messages to follow your instruction. Each rewrite becomes a new swipe. Format: `/rewrite [count or range (optional)] [instruction]`. |
 | `/sys` | Adds a system message. It shows in the chat and steers the model, but no character speaks it. Also `/system`. Format: `/sys [message]`. |
 | `/macros` | Lists prompt macros such as `{{user}}` and `{{char}}`. Also `/macro`. |
 | `/remind` | Sets a timer, then posts a reminder in the chat. Also `/reminder`, `/timer`. Format: `/remind [time] [message]`. |
@@ -59,28 +58,6 @@ Quote names that contain spaces. The older name-first forms such as `/hide Mauki
 
 `/remind` takes a time with `h` (hours), `m` (minutes) or `s` (seconds), then a message. The reminder lives in your browser session, so keep the tab open until it fires.
 
-### Rewrite recent messages
-
-`/rewrite` has the chat's model rewrite messages that are already in the chat, for example to change a character's mood or move a scene. Put a number first to rewrite that many recent messages, or a range of message numbers. With no number, it rewrites the last message.
-
-```text
-/rewrite 10 make her colder and more suspicious
-/rewrite 12-20 move the scene to night
-/rewrite add more description
-```
-
-1. Type `/rewrite`, the number or range, and your instruction.
-2. Send it. A notice shows "Rewriting message 1 of 10…" and counts up as each message is done.
-3. To stop early, click **Stop** in the notice. The message being rewritten finishes first.
-
-Marinara rewrites one message at a time, oldest first, so each one follows the messages rewritten before it. It rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages per command. It does not work in Game Mode.
-
-Each rewrite becomes a new swipe on its message, and the original stays one swipe back. To return to the original, click **Previous swipe** on that message. See [Swipes](messages.md#swipes-alternate-replies).
-
-For each message, the model reads your instruction, the message and up to 30 earlier messages. Messages hidden from the AI are left out. It does not read character cards, lorebooks or your preset. Each message is a separate request to the model and uses tokens.
-
-If it did not work: "Wait for the current reply to finish" means a reply is still being written. Wait for it, then send `/rewrite` again.
-
 ## Story and roleplay commands
 
 | Command | What it does |
@@ -96,6 +73,7 @@ If it did not work: "Wait for the current reply to finish" means a reply is stil
 | `/video` | Roleplay only. Makes a short clip of the latest reply, or of your description, under that reply. Follows Illustrator's **First frame** setting. Needs Illustrator. Format: `/video [description]`. |
 | `/impersonate` | Writes a reply as your persona. Also `/imp`. Format: `/impersonate [direction (optional)]`. |
 | `/impersonate_prompt` | Sets the instruction `/impersonate` uses in this chat. Also `/imp_prompt`. Format: `/impersonate_prompt [prompt or reset]`. |
+| `/rewrite` | Roleplay only. Rewrites messages to follow your instruction, each as a new swipe. `/rewrite undo` takes the latest rewrite back. Format: `/rewrite [count or range (optional)] [instruction]`. |
 
 Most of these work best in Roleplay. `/scene` is run from a Conversation. `/impersonate` and `/impersonate_prompt` are not available in Conversation.
 
@@ -150,6 +128,38 @@ With `template=`, the text you type tells the prompt writer what to show, up to 
 ### Write your reply
 
 `/impersonate ask about the weather` writes a reply in your persona's voice. Your persona is the character that stands for you, written `{{user}}` in prompts. These two commands are not available in Conversation.
+
+### Rewrite messages
+
+`/rewrite` has the chat's model rewrite messages that are already in the chat, for example to change a character's mood or move a scene. With only an instruction, the model picks the messages to rewrite from the last 30. Put a number first to rewrite that many recent messages yourself, or a range of message numbers.
+
+```text
+/rewrite make her colder and more suspicious
+/rewrite 10 make her colder and more suspicious
+/rewrite 12-20 move the scene to night
+```
+
+1. Type `/rewrite`, an optional number or range, and your instruction.
+2. Send it. Without a number, a notice shows "Choosing the messages to rewrite…" while the model picks.
+3. A notice shows "Rewriting message 1 of 4…" and counts up as each message is done. To stop early, click **Stop** in the notice. The message being rewritten finishes first.
+
+Marinara rewrites one message at a time, oldest first, so each one follows the messages rewritten before it. Each rewrite uses the prompt a normal reply at that point of the chat would get: your preset, the character cards, your persona, lorebooks, the chat summary and trackers, with the chat up to that message. It rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages per command.
+
+Each message is a separate request with the chat's full prompt, so rewriting 10 messages costs about as much as 10 replies. Picking the messages costs one more request.
+
+### Undo a rewrite
+
+Each rewrite becomes a new swipe on its message, and the original stays one swipe back. A rewritten swipe shows a small wand icon. Hover over it to see the instruction it followed.
+
+To take back a whole rewrite at once, send:
+
+```text
+/rewrite undo
+```
+
+It removes every swipe of the latest `/rewrite` and shows the swipe each message showed before. Send it again to take back the rewrite before that. To go back on one message only, click **Previous swipe** on it. See [Swipes](messages.md#swipes-alternate-replies).
+
+If it did not work: "Wait for the current reply to finish" means a reply is still being written. Wait for it, then send `/rewrite` again. "The model found nothing to rewrite" means it picked no messages. Add a count or range to choose them yourself.
 
 ## Conversation mode commands
 

@@ -145,7 +145,7 @@ With `template=`, the text you type tells the prompt writer what to show, up to 
 
 A rewrite is one request to the chat's model. It gets the prompt a normal reply would get just before the first message being rewritten: your preset, the character cards, your persona, lorebooks, the chat summary and trackers. The messages to rewrite follow it, and the model rewrites them all in one answer, so each rewritten message fits the others. With only an instruction, the same request decides which of the last 30 messages need to change. A range also shows the model the next few messages, so the end of the range still fits what follows.
 
-`/rewrite` rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages at a time. If the model leaves a message out, or its answer runs out of room before the end, those messages stay as they were and a notice gives their numbers. Rewrite them with a range.
+`/rewrite` rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages at a time. The answer gets room for every message, and more when the model reasons, because reasoning uses the same room. If the model still leaves a message out, or its answer runs out of room before the end, those messages stay as they were. A notice shows the exact command that rewrites them, such as `/rewrite 1530-1530 make her colder`. Use that range form even for one message: `/rewrite 1530 …` would mean the last 1530 messages.
 
 ### Undo a rewrite
 

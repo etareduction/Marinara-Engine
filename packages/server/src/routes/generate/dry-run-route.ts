@@ -580,6 +580,9 @@ export async function registerDryRunRoute(app: FastifyInstance) {
    * - If streaming=false (default): JSON { content: string }
    * - If streaming=true: SSE stream of {type:"token"} then {type:"result"} then {type:"done"}
    *
+   * minOutputTokens: raises the room kept for the answer to at least this many tokens (a caller asking for several
+   * messages at once); the prompt is fitted around it.
+   *
    * Impersonate (same semantics as POST /api/generate with impersonate: true):
    * - Set impersonate: true to generate the user's next in-character line without persisting anything.
    * - userMessage is optional *direction* only (not added as a chat history turn); matches the main route.
@@ -1999,6 +2002,13 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     if (modePresetParameters) applyParameterOverrides(modePresetParameters);
     applyParameterOverrides(connectionParams);
     applyParameterOverrides(chatParams);
+    // A caller that needs a longer answer than one reply (a whole /rewrite batch) raises the room kept for it, and
+    // the prompt is fitted around that room below. It never lowers the chat's own reply budget.
+    const minOutputTokens =
+      typeof body.minOutputTokens === "number" && Number.isFinite(body.minOutputTokens)
+        ? Math.min(Math.floor(body.minOutputTokens), 65_536)
+        : 0;
+    if (minOutputTokens > maxTokens) maxTokens = minOutputTokens;
 
     if (!finalMessages.length) {
       // No (or skipped) preset: fall back to raw mapped messages without any agent/tool behavior.

@@ -655,9 +655,6 @@ function parseMessageIndices(input: string): number[] | null {
 
 // ── /rewrite ────────────────
 
-/** The most messages one /rewrite rewrites, one model call each. */
-export const MAX_REWRITE_MESSAGES = 50;
-const REWRITABLE_MESSAGE_ROLES = new Set(["user", "assistant", "narrator"]);
 /** Chats with a /rewrite running, so a second one waits for it. */
 const rewritingChatIds = new Set<string>();
 
@@ -695,24 +692,6 @@ export function parseRewriteArguments(input: string): RewriteCommand | null {
   return { kind: "rewrite", target: { kind: "auto" }, instruction: trimmed };
 }
 
-/** The ids of the user and AI messages a count or range covers, oldest first. System messages are skipped. */
-export function selectRewriteMessageIds(
-  messages: ReadonlyArray<{ id: string; role: string }>,
-  target: Exclude<RewriteTarget, { kind: "auto" }>,
-): { ids: string[] } | { outOfRange: number } {
-  if (target.kind === "range") {
-    if (target.end > messages.length) return { outOfRange: target.end };
-    return {
-      ids: messages
-        .slice(target.start - 1, target.end)
-        .filter((message) => REWRITABLE_MESSAGE_ROLES.has(message.role))
-        .map((message) => message.id),
-    };
-  }
-  const rewritable = messages.filter((message) => REWRITABLE_MESSAGE_ROLES.has(message.role));
-  return { ids: rewritable.slice(-target.count).map((message) => message.id) };
-}
-
 /** Takes back the latest /rewrite of the chat: its swipes go and each message shows its earlier swipe again. */
 async function undoChatRewrite(ctx: SlashCommandContext): Promise<SlashCommandResult> {
   try {
@@ -742,110 +721,80 @@ async function undoChatRewrite(ctx: SlashCommandContext): Promise<SlashCommandRe
   return { handled: true };
 }
 
-/** The messages a /rewrite covers: counted or ranged here, or picked by the model for an instruction alone. */
-async function pickRewriteMessageIds(
-  command: Extract<RewriteCommand, { kind: "rewrite" }>,
-  ctx: SlashCommandContext,
-): Promise<{ ids: string[] } | { feedback: string }> {
-  if (command.target.kind === "auto") {
-    const toastId = toast.loading(await translateSlash("ui.chat.slash.rewrite.choosing"));
-    try {
-      const plan: { messageIds: string[] } = await api.post(`/chats/${ctx.chatId}/rewrite/plan`, {
-        instruction: command.instruction,
-        debugMode: useUIStore.getState().debugMode,
-      });
-      if (plan.messageIds.length === 0)
-        return { feedback: await translateSlash("ui.chat.slash.rewrite.nothingPicked") };
-      return { ids: plan.messageIds };
-    } catch (error) {
-      return {
-        feedback: await translateSlash("ui.chat.slash.rewrite.planFailed", {
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      };
-    } finally {
-      toast.dismiss(toastId);
-    }
-  }
-  const messages: Array<{ id: string; role: string }> = await api.get(`/chats/${ctx.chatId}/messages`);
-  const selection = selectRewriteMessageIds(messages, command.target);
-  if ("outOfRange" in selection) {
-    return {
-      feedback: await translateSlash("ui.chat.slash.messageOutOfRange", {
-        index: selection.outOfRange,
-        total: messages.length,
-      }),
-    };
-  }
-  if (selection.ids.length === 0) return { feedback: await translateSlash("ui.chat.slash.rewrite.nothing") };
-  return selection;
-}
+type RewriteResult = {
+  batchId: string | null;
+  rewritten: Array<{ messageId: string; number: number }>;
+  unchanged: number[];
+  missing: number[];
+  cutOff: number[];
+};
 
-/** Rewrites the messages a /rewrite covers, one at a time as one batch, with a progress notice that can stop it. */
+/**
+ * Runs a /rewrite as one request: the model reads the chat's full reply prompt and rewrites every message it changes
+ * in one answer. Stop cancels the request, and then nothing is saved.
+ */
 async function rewriteChatMessages(
   command: Extract<RewriteCommand, { kind: "rewrite" }>,
   ctx: SlashCommandContext,
 ): Promise<SlashCommandResult> {
-  const picked = await pickRewriteMessageIds(command, ctx);
-  if ("feedback" in picked) return { handled: true, feedback: picked.feedback };
-  const ids = picked.ids;
-  if (ids.length > MAX_REWRITE_MESSAGES) {
-    return {
-      handled: true,
-      feedback: await translateSlash("ui.chat.slash.rewrite.tooMany", { max: MAX_REWRITE_MESSAGES }),
-    };
-  }
-
-  let stopRequested = false;
-  const total = ids.length;
-  const stopLabel = await translateSlash("ui.chat.slash.rewrite.stop");
-  const stoppingText = await translateSlash("ui.chat.slash.rewrite.stopping");
-  const toastId = toast.loading(await translateSlash("ui.chat.slash.rewrite.progress", { current: 1, total }));
-  const showProgress = async (current: number) => {
-    if (stopRequested) return;
-    toast.loading(await translateSlash("ui.chat.slash.rewrite.progress", { current, total }), {
-      id: toastId,
-      action: {
-        label: stopLabel,
-        onClick: (event) => {
-          // Keep the toast open: it reports when the current message is done.
-          event.preventDefault();
-          stopRequested = true;
-          toast.loading(stoppingText, { id: toastId, action: undefined });
-        },
-      },
-    });
-  };
-
-  let done = 0;
-  // The first rewrite starts the batch; the rest join it, so /rewrite undo takes them back together.
-  let batchId: string | undefined;
+  const controller = new AbortController();
+  const toastId = toast.loading(await translateSlash("ui.chat.slash.rewrite.working"), {
+    action: {
+      label: await translateSlash("ui.chat.slash.rewrite.stop"),
+      onClick: () => controller.abort(),
+    },
+  });
   try {
-    for (const id of ids) {
-      if (stopRequested) break;
-      await showProgress(done + 1);
-      const result: { batchId: string } = await api.post(`/chats/${ctx.chatId}/messages/${id}/rewrite`, {
-        instruction: command.instruction,
-        ...(batchId ? { batchId } : {}),
-        debugMode: useUIStore.getState().debugMode,
-      });
-      batchId = result.batchId;
-      done += 1;
-      // Show each rewrite as it lands.
-      ctx.invalidate();
-    }
+    const result: RewriteResult = await api.post(
+      `/chats/${ctx.chatId}/rewrite`,
+      { instruction: command.instruction, target: command.target, debugMode: useUIStore.getState().debugMode },
+      { signal: controller.signal },
+    );
     toast.dismiss(toastId);
-    if (done < total) {
-      toast.info(await translateSlash("ui.chat.slash.rewrite.stopped", { count: done, total }));
+    if (result.rewritten.length > 0) {
+      toast.success(await translateSlash("ui.chat.slash.rewrite.done", { count: result.rewritten.length }));
+    } else if (command.target.kind === "auto") {
+      return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.nothingPicked") };
     } else {
-      toast.success(await translateSlash("ui.chat.slash.rewrite.done", { count: done }));
+      toast.info(await translateSlash("ui.chat.slash.rewrite.nothingChanged"));
+    }
+    // Messages the model left out or ran out of room for stay as they were; say which, so they can be redone.
+    const notDone = [...result.missing, ...result.cutOff].sort((a, b) => a - b);
+    if (notDone.length > 0) {
+      toast.info(
+        await translateSlash(
+          result.cutOff.length > 0 ? "ui.chat.slash.rewrite.cutOff" : "ui.chat.slash.rewrite.leftOut",
+          {
+            count: notDone.length,
+            numbers: notDone.join(", "),
+          },
+        ),
+      );
     }
   } catch (error) {
     toast.dismiss(toastId);
+    if (controller.signal.aborted) {
+      toast.info(await translateSlash("ui.chat.slash.rewrite.stopped"));
+      return { handled: true };
+    }
+    if (error instanceof ApiError && error.status === 400) {
+      const body = error.payload as { outOfRange?: number; total?: number; max?: number; empty?: boolean } | undefined;
+      if (body?.outOfRange) {
+        return {
+          handled: true,
+          feedback: await translateSlash("ui.chat.slash.messageOutOfRange", {
+            index: body.outOfRange,
+            total: body.total,
+          }),
+        };
+      }
+      if (body?.max) {
+        return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.tooMany", { max: body.max }) };
+      }
+      if (body?.empty) return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.nothing") };
+    }
     toast.error(
       await translateSlash("ui.chat.slash.rewrite.failed", {
-        count: done,
-        total,
         error: error instanceof Error ? error.message : String(error),
       }),
     );
@@ -1810,7 +1759,7 @@ const COMMANDS: SlashCommand[] = [
   {
     name: "rewrite",
     description:
-      "Rewrite messages with an instruction, using the chat's full reply prompt. Each original stays one swipe back; /rewrite undo takes a rewrite back",
+      "Rewrite messages with an instruction, in one request with the chat's full reply prompt. Each original stays one swipe back; /rewrite undo takes a rewrite back",
     usage: "/rewrite [count or range (optional)] [instruction] | /rewrite undo",
     modes: ["roleplay"],
     local: true,

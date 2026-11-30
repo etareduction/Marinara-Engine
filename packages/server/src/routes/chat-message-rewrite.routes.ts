@@ -1,45 +1,50 @@
 // ──────────────────────────────────────────────
 // Rewrite Roleplay messages with an instruction
 // ──────────────────────────────────────────────
-// `/rewrite` in the composer drives these routes. Each rewrite is generated with the prompt a normal reply at that
-// point of the chat would get (POST /api/generate/dryRun: preset, cards, persona, lorebooks, summary, trackers),
-// and saved as a new swipe marked with its batch, so the original stays one swipe back and a whole batch can be
-// undone at once. Messages are rewritten one request at a time, oldest first, so each one reads the earlier
-// messages as already rewritten.
+// `/rewrite` in the composer drives these routes. A whole rewrite is one request to the chat's model, made with the
+// prompt a normal reply gets (POST /api/generate/dryRun: preset, cards, persona, lorebooks, summary, trackers and the
+// chat's own settings). The history stops before the first message in scope; those messages follow in a task, and
+// the model answers with every changed message at once, so the rewrites are one continuous revision. With no count or
+// range it also chooses which messages change. Each rewrite is saved as a new swipe marked with its batch, so the
+// original stays one swipe back and the batch can be undone at once.
 import { createHash } from "node:crypto";
 import { extractLeadingThinkingBlocks } from "@marinara-engine/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import { logDebugOverride, logger } from "../lib/logger.js";
 import { resolveChatUserIdentity } from "../services/chat-user-identity.js";
-import { resolveGameConnection } from "../services/game/connection.service.js";
 import { parseExtra } from "../services/generation/prompt-attachments.js";
-import type { ChatMessage } from "../services/llm/base-provider.js";
-import { createLLMProvider } from "../services/llm/provider-registry.js";
 import { createCharactersStorage } from "../services/storage/characters.storage.js";
 import { createChatsStorage } from "../services/storage/chats.storage.js";
-import { createConnectionsStorage } from "../services/storage/connections.storage.js";
 import { newId } from "../utils/id-generator.js";
 import { notFound } from "../utils/not-found.js";
 import { readPersonaSnapshotName, resolveCharacterNameMap } from "./generate/generate-route-utils.js";
 import { forwardDryRun } from "./generate/prompt-preview.js";
 
-const instructionSchema = z.string().trim().min(1).max(4000);
-const rewriteMessageSchema = z.object({
-  instruction: instructionSchema,
-  /** Groups the swipes of one /rewrite so they can be undone together. A new batch starts without one. */
-  batchId: z.string().trim().min(1).max(100).optional(),
-  /** The UI debug mode: logs what this route adds to the prompt even when the log level hides debug lines. */
+const targetSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("auto") }),
+  z.object({ kind: z.literal("last"), count: z.number().int().min(1) }),
+  z.object({ kind: z.literal("range"), start: z.number().int().min(1), end: z.number().int().min(1) }),
+]);
+const rewriteSchema = z.object({
+  instruction: z.string().trim().min(1).max(4000),
+  target: targetSchema,
+  /** The UI debug mode: logs the task added to the prompt even when the log level hides debug lines. */
   debugMode: z.boolean().optional(),
 });
-const planSchema = z.object({ instruction: instructionSchema, debugMode: z.boolean().optional() });
 const undoSchema = z.object({ batchId: z.string().trim().min(1).max(100).optional() });
 
 const REWRITABLE_ROLES = new Set(["user", "assistant", "narrator"]);
+/** The most messages one /rewrite takes, counted or ranged. */
+export const MAX_REWRITE_MESSAGES = 50;
 /** How many recent messages the model may choose from when /rewrite is given no count or range. */
-export const REWRITE_PLAN_CANDIDATE_LIMIT = 30;
-const PLAN_EXCERPT_CHARS = 160;
-const INSTRUCTION_ERROR = "An instruction of 1 to 4000 characters is required";
+export const REWRITE_AUTO_CANDIDATES = 30;
+/** Later messages shown after a ranged rewrite as context, so its end still fits what follows. */
+const FOLLOWING_CONTEXT_MESSAGES = 5;
+/** Answer room: about 3 characters a token for the text in scope, plus room for the blocks and any reasoning. */
+const OUTPUT_TOKENS_PER_CHAR = 1 / 3;
+const OUTPUT_TOKENS_EXTRA = 1024;
+const OUTPUT_TOKENS_CAP = 32_000;
 
 /** What a rewritten swipe records in its extra, so the swipe can be recognized and its batch undone. */
 export interface ModelRewriteMark {
@@ -75,46 +80,108 @@ function readModelRewriteMark(extra: unknown): ModelRewriteMark | null {
   };
 }
 
-/** The guidance that turns the next reply into a rewrite of `original`. It goes in as a generation guide. */
-export function buildRewriteGuide(input: { original: string; instruction: string; speaker: string }): string {
+type ScopeMessage = {
+  id: string;
+  number: number;
+  role: string;
+  content: string;
+  characterId?: string | null;
+  extra?: unknown;
+};
+
+/**
+ * The messages a rewrite works on, in chat order: `scope` holds the ones it may change (all of them must change for a
+ * count or range; the model chooses for `auto`), `following` a few later ones shown as context only. Numbers are the
+ * chat's message numbers, as /goto and /hide use them.
+ */
+export function selectRewriteScope(
+  messages: ReadonlyArray<Omit<ScopeMessage, "number">>,
+  target: z.infer<typeof targetSchema>,
+): { scope: ScopeMessage[]; following: ScopeMessage[]; chooses: boolean } | { outOfRange: number } | { tooMany: true } {
+  const numbered = messages.map((message, index) => ({ ...message, number: index + 1 }));
+  const rewritable = numbered.filter(
+    (message) =>
+      REWRITABLE_ROLES.has(message.role) && message.content.trim() && parseExtra(message.extra).hiddenFromAI !== true,
+  );
+  if (target.kind === "auto") {
+    return { scope: rewritable.slice(-REWRITE_AUTO_CANDIDATES), following: [], chooses: true };
+  }
+  if (target.kind === "range" && Math.max(target.start, target.end) > messages.length) {
+    return { outOfRange: Math.max(target.start, target.end) };
+  }
+  const scope =
+    target.kind === "last"
+      ? rewritable.slice(-target.count)
+      : rewritable.filter(
+          (message) =>
+            message.number >= Math.min(target.start, target.end) &&
+            message.number <= Math.max(target.start, target.end),
+        );
+  if (scope.length > MAX_REWRITE_MESSAGES) return { tooMany: true };
+  const last = scope.at(-1)?.number ?? Infinity;
+  const following = rewritable.filter((message) => message.number > last).slice(0, FOLLOWING_CONTEXT_MESSAGES);
+  return { scope, following, chooses: false };
+}
+
+const escapeBlock = (text: string) => text.replace(/<\/(message|rewrite)>/gi, "</$1 >");
+
+/** The task that turns the next reply into the whole rewrite. It goes in last, as the generation guide. */
+export function buildRewriteTask(input: {
+  instruction: string;
+  scope: ReadonlyArray<ScopeMessage & { speaker: string }>;
+  following: ReadonlyArray<ScopeMessage & { speaker: string }>;
+  chooses: boolean;
+}): string {
+  const block = (message: ScopeMessage & { speaker: string }, rewrite: boolean) =>
+    `<message number="${message.number}" speaker="${message.speaker.replace(/["<>\r\n]+/g, " ")}" rewrite="${rewrite ? "yes" : "no"}">\n${escapeBlock(message.content)}\n</message>`;
   return [
-    `This turn is a rewrite of an existing message by ${input.speaker}, not a new message.`,
-    `Rewrite the message inside <message_to_rewrite> so that it follows this instruction: ${input.instruction}`,
-    "Keep the same speaker, point of view, tense and formatting. Change what the instruction asks for and whatever has to change with it, keep everything else, stay consistent with the story so far, and do not continue past the end of the message.",
-    "Reply with the rewritten message only.",
-    `<message_to_rewrite>\n${input.original.replace(/<\/message_to_rewrite>/gi, "</message_to_rewrite >")}\n</message_to_rewrite>`,
+    "This turn is not a new reply. The user wants part of the story rewritten so that it follows this instruction:",
+    input.instruction,
+    "",
+    "The messages of that part follow, numbered as in the chat, in order; the story before them is the chat above.",
+    input.chooses
+      ? "Decide which of them have to change to follow the instruction: the ones it is about, and later ones that would contradict them otherwise. Leave the others out of your answer."
+      : 'Rewrite every message marked rewrite="yes". Messages marked rewrite="no" are context only: do not rewrite them.',
+    "Write the rewrites as one continuous revision: each rewritten message must fit the rewritten messages before it, the story before this part, and the messages you leave as they are. Keep each message's speaker, point of view, tense and formatting; change what the instruction asks for and whatever has to change with it, and keep everything else. Do not add, merge or split messages.",
+    "Answer with only the rewritten messages, each in full, in order, each in its own block:",
+    '<rewrite number="12">',
+    "the whole new text of message 12",
+    "</rewrite>",
+    ...(input.chooses ? ["If no message needs to change, answer with only <no_changes/>."] : []),
+    "",
+    "<messages>",
+    ...input.scope.map((message) => block(message, true)),
+    ...input.following.map((message) => block(message, false)),
+    "</messages>",
   ].join("\n");
 }
 
-/** The model's answer without leading reasoning, a code fence, or the rewrite tags wrapped around all of it. */
+/** The model's answer without leading reasoning, a code fence, or a block wrapped around all of it. */
 export function cleanRewrittenMessage(text: string): string {
-  let cleaned = extractLeadingThinkingBlocks(text).content.trim();
+  let cleaned = text.trim();
   const fence = cleaned.match(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n?```$/);
   if (fence) cleaned = fence[1]!.trim();
-  const block = cleaned.match(/^<message_to_rewrite>\s*([\s\S]*?)\s*<\/message_to_rewrite>$/i);
-  if (block) cleaned = block[1]!.trim();
   return cleaned;
 }
 
-/** The message numbers in the model's answer to a plan request: a JSON `messages` list, or failing that any list. */
-export function parseRewritePlan(text: string): number[] | null {
+/**
+ * The rewritten messages in the model's answer, by message number. A block the answer cut off (no closing tag, as
+ * when it ran out of room) is reported in `cutOff` and never used.
+ */
+export function parseRewriteBlocks(text: string): { rewrites: Map<number, string>; cutOff: number[] } {
   const answer = extractLeadingThinkingBlocks(text).content;
-  const isNumber = (value: unknown): value is number => Number.isInteger(value) && (value as number) > 0;
-  const json = answer.match(/\{[\s\S]*\}/);
-  if (json) {
-    try {
-      const parsed = JSON.parse(json[0]) as { messages?: unknown };
-      if (Array.isArray(parsed.messages)) return parsed.messages.filter(isNumber);
-    } catch {
-      // Fall through to a bare list.
-    }
+  const rewrites = new Map<number, string>();
+  const closed = /<rewrite\s+number="(\d+)"\s*>([\s\S]*?)<\/rewrite>/gi;
+  let end = 0;
+  for (const match of answer.matchAll(closed)) {
+    rewrites.set(Number(match[1]), cleanRewrittenMessage(match[2]!));
+    end = match.index! + match[0].length;
   }
-  const list = answer.match(/\[([\d\s,]*)\]/);
-  if (!list) return null;
-  return list[1]!
-    .split(",")
-    .map((part) => Number.parseInt(part.trim(), 10))
-    .filter(isNumber);
+  const open = /<rewrite\s+number="(\d+)"\s*>/gi;
+  open.lastIndex = end;
+  const cutOff: number[] = [];
+  for (let match = open.exec(answer); match; match = open.exec(answer)) cutOff.push(Number(match[1]));
+  return { rewrites, cutOff };
 }
 
 /** Pass on a failed dryRun hop's own error, as a 4xx it chose or else a 502. */
@@ -133,7 +200,6 @@ function sendDryRunFailure(reply: FastifyReply, response: { statusCode: number; 
 export async function chatMessageRewriteRoutes(app: FastifyInstance) {
   const chats = createChatsStorage(app.db);
   const characters = createCharactersStorage(app.db);
-  const connections = createConnectionsStorage(app.db);
   type Chat = NonNullable<Awaited<ReturnType<typeof chats.getById>>>;
 
   /** The chat when /rewrite can work on it. Otherwise the reply is already sent and this returns null. */
@@ -164,177 +230,137 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
   };
 
   /**
-   * POST /api/chats/:chatId/messages/:messageId/rewrite
-   * Rewrites one user, assistant or narrator message with the chat's normal reply prompt and adds the result as
-   * its active swipe, marked with the batch. Returns the message and the batch id for the run's next message.
+   * POST /api/chats/:chatId/rewrite
+   * Rewrites the messages a target covers with one request to the chat's model and saves each changed message as a
+   * new active swipe, all marked with one batch. Reports what was rewritten, left unchanged, left out by the model,
+   * or cut off when the answer ran out of room. A client that disconnects (Stop) cancels the request; then nothing is
+   * saved.
    */
-  app.post<{ Params: { chatId: string; messageId: string } }>(
-    "/:chatId/messages/:messageId/rewrite",
-    async (req, reply) => {
-      const parsed = rewriteMessageSchema.safeParse(req.body ?? {});
-      if (!parsed.success) return reply.status(400).send({ error: INSTRUCTION_ERROR });
-      const { instruction, debugMode = false } = parsed.data;
-      const batchId = parsed.data.batchId ?? newId();
-      const { chatId, messageId } = req.params;
+  app.post<{ Params: { chatId: string } }>("/:chatId/rewrite", async (req, reply) => {
+    const parsed = rewriteSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "An instruction of 1 to 4000 characters and a target are required" });
+    }
+    const { instruction, target, debugMode = false } = parsed.data;
+    const { chatId } = req.params;
+    const chat = await loadRoleplayChat(chatId, reply);
+    if (!chat) return reply;
 
-      const chat = await loadRoleplayChat(chatId, reply);
-      if (!chat) return reply;
-      const message = await chats.getMessage(messageId);
-      if (!message || message.chatId !== chatId) return notFound(reply, "Message not found");
-      if (!REWRITABLE_ROLES.has(message.role)) {
-        return reply.status(400).send({ error: "Only your messages and the AI's replies can be rewritten" });
-      }
+    const all = await chats.listMessages(chatId);
+    const selection = selectRewriteScope(all, target);
+    if ("outOfRange" in selection) {
+      return reply
+        .status(400)
+        .send({ error: "Message out of range", outOfRange: selection.outOfRange, total: all.length });
+    }
+    if ("tooMany" in selection) {
+      return reply
+        .status(400)
+        .send({ error: `/rewrite takes up to ${MAX_REWRITE_MESSAGES} messages`, max: MAX_REWRITE_MESSAGES });
+    }
+    const { scope, following, chooses } = selection;
+    if (scope.length === 0)
+      return reply.status(400).send({ error: "There are no messages to rewrite there", empty: true });
 
-      const speakerOf = await speakerNames(chat, [message]);
-      const guide = buildRewriteGuide({ original: message.content, instruction, speaker: speakerOf(message) });
-      logDebugOverride(
-        debugMode,
-        "[debug/rewrite] guide added to the reply prompt of message %s:\n%s",
-        messageId,
-        guide,
+    const speakerOf = await speakerNames(chat, [...scope, ...following]);
+    const withSpeaker = (message: ScopeMessage) => ({ ...message, speaker: speakerOf(message) });
+    const task = buildRewriteTask({
+      instruction,
+      scope: scope.map(withSpeaker),
+      following: following.map(withSpeaker),
+      chooses,
+    });
+    logDebugOverride(debugMode, "[debug/rewrite] task added to the reply prompt of chat %s:\n%s", chatId, task);
+    const textChars = scope.reduce((sum, message) => sum + message.content.length, 0);
+    const minOutputTokens = Math.min(
+      OUTPUT_TOKENS_CAP,
+      Math.ceil(textChars * OUTPUT_TOKENS_PER_CHAR) + OUTPUT_TOKENS_EXTRA,
+    );
+
+    // Stop on the client closes this request; the dryRun hop is then aborted by its run id.
+    const runId = newId();
+    let finished = false;
+    const onClose = () => {
+      if (finished) return;
+      void forwardDryRun(app, req, { runId, chatId }, "/api/generate/dryRun/abort").catch((error) =>
+        logger.warn(error, "[rewrite] Could not cancel the rewrite of chat %s", chatId),
       );
-
-      // The prompt a reply at this point of the chat would get: the history before the message, with the guide
-      // last. A user message is rewritten the way Impersonate writes one.
-      const isUser = message.role === "user";
-      const response = await forwardDryRun(app, req, {
+    };
+    reply.raw.once("close", onClose);
+    let response: Awaited<ReturnType<typeof forwardDryRun>>;
+    try {
+      // The prompt a reply would get just before the first message in scope, with the task last.
+      response = await forwardDryRun(app, req, {
         chatId,
-        regenerateMessageId: messageId,
-        generationGuide: guide,
-        ...(isUser ? { impersonate: true } : message.characterId ? { forCharacterId: message.characterId } : {}),
+        regenerateMessageId: scope[0]!.id,
+        generationGuide: task,
+        minOutputTokens,
+        runId,
         streaming: false,
         injectLorebook: true,
         injectTrackers: true,
         injectChatSummary: true,
       });
-      if (response.statusCode !== 200) {
-        logger.warn("[rewrite] The reply prompt run failed for message %s (%d)", messageId, response.statusCode);
-        return sendDryRunFailure(reply, response, "The rewrite could not be generated");
+    } finally {
+      finished = true;
+      reply.raw.off("close", onClose);
+    }
+    if (response.statusCode !== 200) {
+      logger.warn("[rewrite] The reply prompt run failed for chat %s (%d)", chatId, response.statusCode);
+      return sendDryRunFailure(reply, response, "The rewrite could not be generated");
+    }
+    const result = response.json<{ content?: unknown; aborted?: unknown }>();
+    if (result.aborted === true) return reply.status(409).send({ error: "The rewrite was stopped", aborted: true });
+    const answer = typeof result.content === "string" ? result.content : "";
+    logDebugOverride(debugMode, "[debug/rewrite] answer for chat %s:\n%s", chatId, answer);
+
+    const { rewrites, cutOff } = parseRewriteBlocks(answer);
+    const batchId = newId();
+    const rewritten: Array<{ messageId: string; number: number }> = [];
+    const unchanged: number[] = [];
+    const missing: number[] = [];
+    for (const message of scope) {
+      const text = rewrites.get(message.number);
+      if (text === undefined) {
+        if (!chooses && !cutOff.includes(message.number)) missing.push(message.number);
+        continue;
       }
-      const result = response.json<{ content?: unknown; aborted?: unknown }>();
-      if (result.aborted === true) return reply.status(502).send({ error: "The rewrite was stopped" });
-      const rewritten = cleanRewrittenMessage(typeof result.content === "string" ? result.content : "");
-      if (!rewritten) return reply.status(502).send({ error: "The model returned an empty rewrite" });
-
-      const previousSwipeIndex = message.activeSwipeIndex ?? 0;
-      const previousSwipe = ((await chats.getSwipes(messageId)) as Array<{ id: string; index: number }>).find(
-        (swipe) => swipe.index === previousSwipeIndex,
-      );
-      const created = await chats.addSwipe(messageId, rewritten, false);
-      // addSwipe can reshape a user message's text (typed commands), so the hash is of the text it saved.
-      const saved = await chats.getMessage(messageId);
-      const mark: ModelRewriteMark = {
-        batchId,
-        instruction,
-        ...(previousSwipe ? { previousSwipeId: previousSwipe.id } : {}),
-        previousSwipeIndex,
-        contentHash: hashRewriteContent(saved?.content ?? rewritten),
-        rewrittenAt: new Date().toISOString(),
-      };
-      await chats.updateMessageExtraForSwipe(messageId, created.index, { modelRewrite: mark });
-      return { message: await chats.getMessage(messageId), batchId };
-    },
-  );
-
-  /**
-   * POST /api/chats/:chatId/rewrite/plan
-   * Asks the chat's model which recent messages an instruction needs rewritten. The model reads the chat's normal
-   * reply prompt and a numbered list of the candidates, and answers with message numbers.
-   */
-  app.post<{ Params: { chatId: string } }>("/:chatId/rewrite/plan", async (req, reply) => {
-    const parsed = planSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return reply.status(400).send({ error: INSTRUCTION_ERROR });
-    const { instruction, debugMode = false } = parsed.data;
-    const { chatId } = req.params;
-    const chat = await loadRoleplayChat(chatId, reply);
-    if (!chat) return reply;
-
-    const candidates = (await chats.listMessages(chatId))
-      .map((row, index) => ({ row, number: index + 1 }))
-      .filter(
-        ({ row }) =>
-          REWRITABLE_ROLES.has(row.role) && row.content.trim() && parseExtra(row.extra).hiddenFromAI !== true,
-      )
-      .slice(-REWRITE_PLAN_CANDIDATE_LIMIT);
-    if (candidates.length === 0) return { messageIds: [], numbers: [] };
-
-    let resolved: Awaited<ReturnType<typeof resolveGameConnection>>;
-    try {
-      resolved = await resolveGameConnection(connections, null, chat);
-    } catch (error) {
-      return reply.status(400).send({ error: error instanceof Error ? error.message : "No model for this chat" });
+      if (!text || text === message.content.trim()) {
+        unchanged.push(message.number);
+        continue;
+      }
+      await saveRewrite(message.id, text, { batchId, instruction });
+      rewritten.push({ messageId: message.id, number: message.number });
     }
-    const { conn, baseUrl } = resolved;
-    if (!conn) return reply.status(400).send({ error: "API connection not found" });
-
-    const preview = await forwardDryRun(app, req, {
-      chatId,
-      returnPrompt: true,
-      streaming: false,
-      injectLorebook: true,
-      injectTrackers: true,
-      injectChatSummary: true,
-    });
-    if (preview.statusCode !== 200) return sendDryRunFailure(reply, preview, "The chat's prompt could not be prepared");
-    const promptMessages = preview.json<{ prompt?: { messages?: ChatMessage[] } }>().prompt?.messages ?? [];
-
-    const speakerOf = await speakerNames(
-      chat,
-      candidates.map(({ row }) => row),
-    );
-    const list = candidates
-      .map(({ row, number }) => {
-        const text = row.content.replace(/\s+/g, " ").trim();
-        return `#${number} ${speakerOf(row)}: ${text.length > PLAN_EXCERPT_CHARS ? `${text.slice(0, PLAN_EXCERPT_CHARS)}…` : text}`;
-      })
-      .join("\n");
-    // ponytail: the list goes after a prompt already fitted to the context, inside the room it keeps for the reply
-    // (30 short lines, about 1,500 tokens). A chat whose reply room is smaller than that needs the list fitted too.
-    const request = [
-      "[Pause the story. This is a request from the user, not a turn of the story.]",
-      `The user wants to rewrite part of the story so that it follows this instruction: ${instruction}`,
-      "These are the most recent messages, numbered as in the chat, with their opening words:",
-      list,
-      "Pick the messages that have to be rewritten for the story to follow the instruction: the ones the instruction is about, and later ones that would contradict them otherwise. Leave out messages that can stay as they are.",
-      'Reply with JSON only, like {"messages": [12, 14]}. Reply {"messages": []} if nothing needs to change.',
-    ].join("\n");
-    logDebugOverride(
-      debugMode,
-      "[debug/rewrite] plan request added to the reply prompt of chat %s:\n%s",
-      chatId,
-      request,
-    );
-
-    const provider = createLLMProvider(
-      conn.provider,
-      baseUrl,
-      conn.apiKey,
-      conn.maxContext,
-      conn.openrouterProvider,
-      conn.maxTokensOverride,
-      conn.claudeFastMode === "true",
-      conn.treatAsLocalEndpoint === "true",
-      conn.defaultParameters,
-      conn.id,
-    );
-    let answer: string;
-    try {
-      const result = await provider.chatComplete([...promptMessages, { role: "user", content: request }], {
-        model: conn.model,
-        maxTokens: 1024,
-      });
-      answer = result.content ?? "";
-    } catch (error) {
-      logger.error(error, "[rewrite] The plan call failed for chat %s", chatId);
-      return reply.status(502).send({ error: error instanceof Error ? error.message : "The model call failed" });
-    }
-    logDebugOverride(debugMode, "[debug/rewrite] plan answer for chat %s: %s", chatId, answer);
-    const numbers = parseRewritePlan(answer);
-    if (!numbers) return reply.status(502).send({ error: "The model did not say which messages to rewrite" });
-    const picked = new Set(numbers);
-    const chosen = candidates.filter(({ number }) => picked.has(number));
-    return { messageIds: chosen.map(({ row }) => row.id), numbers: chosen.map(({ number }) => number) };
+    const inScope = new Set(scope.map((message) => message.number));
+    return {
+      batchId: rewritten.length > 0 ? batchId : null,
+      rewritten,
+      unchanged,
+      missing,
+      cutOff: cutOff.filter((number) => inScope.has(number)),
+    };
   });
+
+  /** Adds `text` as the message's new shown swipe, marked so undo can recognize it and take it back safely. */
+  const saveRewrite = async (messageId: string, text: string, batch: { batchId: string; instruction: string }) => {
+    const message = await chats.getMessage(messageId);
+    const previousSwipeIndex = message?.activeSwipeIndex ?? 0;
+    const previousSwipe = ((await chats.getSwipes(messageId)) as Array<{ id: string; index: number }>).find(
+      (swipe) => swipe.index === previousSwipeIndex,
+    );
+    const created = await chats.addSwipe(messageId, text, false);
+    // addSwipe can reshape a user message's text (typed commands), so the hash is of the text it saved.
+    const saved = await chats.getMessage(messageId);
+    const mark: ModelRewriteMark = {
+      ...batch,
+      ...(previousSwipe ? { previousSwipeId: previousSwipe.id } : {}),
+      previousSwipeIndex,
+      contentHash: hashRewriteContent(saved?.content ?? text),
+      rewrittenAt: new Date().toISOString(),
+    };
+    await chats.updateMessageExtraForSwipe(messageId, created.index, { modelRewrite: mark });
+  };
 
   /**
    * POST /api/chats/:chatId/rewrite/undo

@@ -41,34 +41,13 @@ export const MAX_REWRITE_MESSAGES = 50;
 export const REWRITE_AUTO_CANDIDATES = 30;
 /** Later messages shown after a ranged rewrite as context, so its end still fits what follows. */
 const FOLLOWING_CONTEXT_MESSAGES = 5;
-/** Visible answer room: the text in scope, with room to grow, plus each message's block tags and a margin. */
-const ANSWER_GROWTH = 1.25;
-const ANSWER_TOKENS_PER_BLOCK = 40;
-const ANSWER_TOKENS_EXTRA = 1024;
-const ANSWER_TOKENS_CAP = 32_000;
-
 /**
- * A rough count of the tokens it takes to write `text` back: about 3 characters a token for Latin script, 2 for
- * other alphabets such as Cyrillic or Greek, and 1 for Chinese, Japanese and Korean. Generous on purpose: running
- * out of room loses the rest of the answer, while unused room costs nothing.
+ * The most the model's answer to one rewrite may use, reasoning included. It is not sized from the text being
+ * rewritten (a rewrite can come out much longer, and reasoning can take any share); its only purpose is to bound
+ * what one rewrite can cost. dryRun lowers it to the model's known output limit, and the chat's own reply budget
+ * still applies when that is larger.
  */
-export function estimateAnswerTokens(text: string): number {
-  let tokens = 0;
-  for (const character of text) {
-    const codePoint = character.codePointAt(0)!;
-    tokens += codePoint < 0x0250 ? 1 / 3 : codePoint >= 0x2e80 ? 1 : 1 / 2;
-  }
-  return tokens;
-}
-
-/** The room to ask for the visible answer of a rewrite of these messages. */
-export function rewriteAnswerTokens(scope: ReadonlyArray<{ content: string }>): number {
-  const text = scope.reduce((sum, message) => sum + estimateAnswerTokens(message.content), 0);
-  return Math.min(
-    ANSWER_TOKENS_CAP,
-    Math.ceil(text * ANSWER_GROWTH + scope.length * ANSWER_TOKENS_PER_BLOCK + ANSWER_TOKENS_EXTRA),
-  );
-}
+export const REWRITE_OUTPUT_TOKENS = 32_000;
 
 /** Runs of consecutive messages in scope that were not rewritten, as [first, last] message numbers. */
 export function redoRanges(
@@ -314,8 +293,6 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
       chooses,
     });
     logDebugOverride(debugMode, "[debug/rewrite] task added to the reply prompt of chat %s:\n%s", chatId, task);
-    // Room for the visible answer; dryRun adds room for reasoning on top when the request reasons.
-    const minOutputTokens = rewriteAnswerTokens(scope);
 
     // Stop on the client closes this request; the dryRun hop is then aborted by its run id.
     const runId = newId();
@@ -334,7 +311,7 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
         chatId,
         regenerateMessageId: scope[0]!.id,
         generationGuide: task,
-        minOutputTokens,
+        minOutputTokens: REWRITE_OUTPUT_TOKENS,
         runId,
         streaming: false,
         injectLorebook: true,

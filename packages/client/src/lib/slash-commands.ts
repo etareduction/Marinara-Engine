@@ -727,6 +727,8 @@ type RewriteResult = {
   unchanged: number[];
   missing: number[];
   cutOff: number[];
+  /** Ranges of message numbers that were not rewritten, for the follow-up commands the notice shows. */
+  redo?: Array<[number, number]>;
 };
 
 /**
@@ -758,17 +760,22 @@ async function rewriteChatMessages(
     } else {
       toast.info(await translateSlash("ui.chat.slash.rewrite.nothingChanged"));
     }
-    // Messages the model left out or ran out of room for stay as they were; say which, so they can be redone.
+    // Messages the model left out or ran out of room for stay as they were. Say which, with the exact commands that
+    // redo them: a bare number would mean "the last N messages", so each is a range, even of one message.
     const notDone = [...result.missing, ...result.cutOff].sort((a, b) => a - b);
     if (notDone.length > 0) {
+      const ranges = result.redo?.length ? result.redo : notDone.map((number): [number, number] => [number, number]);
+      const commands = ranges.map(([start, end]) => `/rewrite ${start}-${end} ${command.instruction}`).join("  ·  ");
       toast.info(
         await translateSlash(
           result.cutOff.length > 0 ? "ui.chat.slash.rewrite.cutOff" : "ui.chat.slash.rewrite.leftOut",
           {
             count: notDone.length,
             numbers: notDone.join(", "),
+            commands,
           },
         ),
+        { duration: 20_000 },
       );
     }
   } catch (error) {

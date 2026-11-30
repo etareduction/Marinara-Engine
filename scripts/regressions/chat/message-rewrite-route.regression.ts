@@ -21,7 +21,8 @@ process.env.LOG_LEVEL = "silent";
 const { default: Fastify } = await import("../../../packages/server/node_modules/fastify/fastify.js");
 const { getDB, closeDB } = await import("../../../packages/server/src/db/connection.js");
 const { generateRoutes } = await import("../../../packages/server/src/routes/generate.routes.js");
-const { chatMessageRewriteRoutes } = await import("../../../packages/server/src/routes/chat-message-rewrite.routes.js");
+const { chatMessageRewriteRoutes, estimateAnswerTokens, redoRanges } =
+  await import("../../../packages/server/src/routes/chat-message-rewrite.routes.js");
 const { createChatsStorage } = await import("../../../packages/server/src/services/storage/chats.storage.js");
 const { createCharactersStorage } = await import("../../../packages/server/src/services/storage/characters.storage.js");
 const { createConnectionsStorage } =
@@ -124,12 +125,12 @@ try {
   }
 
   /** A chat of its own with these messages; returns the chat and the message ids in order. */
-  const buildChat = async (lines: Array<[string, string]>, mode = "roleplay") => {
+  const buildChat = async (lines: Array<[string, string]>, mode = "roleplay", connectionId = connection.id) => {
     const chat = await chats.create({
       name: "Rewrite case",
       mode,
       characterIds: [mira.id],
-      connectionId: connection.id,
+      connectionId,
       promptPresetId: preset.id,
     });
     assert(chat);
@@ -283,6 +284,7 @@ try {
         assert.deepEqual(numbers(body), [4]);
         assert.deepEqual(body.cutOff, [5]);
         assert.deepEqual(body.missing, []);
+        assert.deepEqual(body.redo, [[5, 5]], "the follow-up range covers only what was not rewritten");
         assert.deepEqual((await state(ids[4]!)).swipes, ["She nods."], "a cut-off block is never saved");
       },
     },
@@ -292,9 +294,64 @@ try {
         const { chatId, ids } = await gateChat();
         const response = await rewrite(chatId, { kind: "last", count: 2 }, blocks([4, "Thanks, Mira!"]));
         assert.equal(response.statusCode, 200, response.body);
-        assert.deepEqual(response.json(), { batchId: null, rewritten: [], unchanged: [4], missing: [5], cutOff: [] });
+        assert.deepEqual(response.json(), {
+          batchId: null,
+          rewritten: [],
+          unchanged: [4],
+          missing: [5],
+          cutOff: [],
+          redo: [[5, 5]],
+        });
         assert.deepEqual((await state(ids[3]!)).swipes, ["Thanks, Mira!"]);
         assert.deepEqual((await state(ids[4]!)).swipes, ["She nods."]);
+      },
+    },
+    {
+      name: "the answer gets room for every message, more for other alphabets, and more again when the model reasons",
+      async run() {
+        assert.ok(
+          estimateAnswerTokens("Привет, как дела? ".repeat(50)) > estimateAnswerTokens("Privet, kak dela? ".repeat(50)),
+          "Cyrillic text is counted as more tokens than the same length of Latin text",
+        );
+        assert.deepEqual(
+          redoRanges(
+            [4, 5, 6, 8, 9].map((number) => ({ number })),
+            new Set([5, 6, 9]),
+          ),
+          [
+            [5, 6],
+            [9, 9],
+          ],
+          "a rewritten message splits the follow-up ranges",
+        );
+        // Long replies, so the rewrite's own room is bigger than the chat's 4,096-token reply budget.
+        const long: Array<[string, string]> = Array.from({ length: 4 }, (_, index) => [
+          index % 2 ? "assistant" : "user",
+          `Scene ${index + 1}. ${"Mira watches the gate and the road beyond it. ".repeat(80)}`,
+        ]);
+        // A wide context, so fitting the prompt never has to shrink the room asked for.
+        const wide = await createConnectionsStorage(db).create({
+          name: "Wide fixture",
+          provider: "custom",
+          model: "fixture",
+          apiKey: "fixture",
+          baseUrl: `http://127.0.0.1:${address.port}/v1`,
+          maxContext: 400_000,
+        });
+        assert(wide);
+        const plain = await buildChat(long, "roleplay", wide.id);
+        const reasoning = await buildChat(long, "roleplay", wide.id);
+        await chats.patchMetadata(plain.chatId, { chatParameters: { reasoningEffort: null } });
+        await chats.patchMetadata(reasoning.chatId, { chatParameters: { reasoningEffort: "high" } });
+        const room = async (chatId: string) => {
+          const response = await rewrite(chatId, { kind: "last", count: 4 }, blocks([1, "Scene one, shorter."]));
+          assert.equal(response.statusCode, 200, response.body);
+          return requests.at(-1)!.maxTokens ?? 0;
+        };
+        const without = await room(plain.chatId);
+        const withReasoning = await room(reasoning.chatId);
+        assert.ok(without > 4096, `the answer gets room for all four long messages (${without})`);
+        assert.equal(withReasoning, without * 4, "high effort adds three times the answer room for reasoning");
       },
     },
     {

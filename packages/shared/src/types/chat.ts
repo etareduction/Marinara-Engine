@@ -1066,6 +1066,13 @@ export interface MessageExtra {
   proseGuardianRewrittenText?: string | null;
   /** Timestamp for the last post-processing rewrite applied to this message. */
   proseGuardianRewrittenAt?: string | null;
+  /** Set on a swipe that /rewrite wrote: its batch (undone together), the instruction, and the swipe shown before. */
+  modelRewrite?: {
+    batchId: string;
+    instruction: string;
+    previousSwipeIndex: number;
+    rewrittenAt: string;
+  } | null;
   /**
    * Conversation-mode assistant content before hidden character commands were
    * stripped from visible display. Used for future prompt history so commands

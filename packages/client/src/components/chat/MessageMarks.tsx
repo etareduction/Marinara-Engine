@@ -11,7 +11,7 @@ import {
   readMessagePrivateNoteRecipientId,
 } from "@marinara-engine/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bookmark, Pin, StickyNote } from "lucide-react";
+import { Bookmark, Pin, StickyNote, WandSparkles } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation as useUiTranslation } from "react-i18next";
@@ -51,6 +51,22 @@ export function readMessageMarks(message: { extra?: unknown }) {
   const pinned = isMessagePinnedToContext(message.extra);
   const note = readMessagePrivateNote(message.extra);
   return { bookmark, pinned, note, any: !!bookmark || pinned || !!note };
+}
+
+/** The instruction of the /rewrite that wrote the shown swipe ("" when it was not saved), or null for no rewrite. */
+function readModelRewriteInstruction(extra: unknown): string | null {
+  let parsed: unknown = extra;
+  if (typeof extra === "string") {
+    try {
+      parsed = JSON.parse(extra);
+    } catch {
+      return null;
+    }
+  }
+  const mark = parsed && typeof parsed === "object" ? (parsed as { modelRewrite?: unknown }).modelRewrite : null;
+  if (!mark || typeof mark !== "object") return null;
+  const instruction = (mark as { instruction?: unknown }).instruction;
+  return typeof instruction === "string" ? instruction : "";
 }
 
 function useSaveMessageMarks(message: MarkableMessage) {
@@ -288,13 +304,23 @@ export function MessageMarkIndicators({ message, className }: { message: Markabl
   useEffect(() => {
     if (!marks.note) setOpen(false);
   }, [marks.note, setOpen]);
-  if (!marks.any) return null;
+  // A swipe /rewrite wrote says so, with the instruction it followed.
+  const rewrite = readModelRewriteInstruction(message.extra);
+  if (!marks.any && rewrite === null) return null;
   const iconClass = "shrink-0 text-[var(--marinara-chat-chrome-highlight-text)]";
+  const rewriteTitle = rewrite
+    ? localizeUi("ui.chat.messagemarks.rewrittenWith", { instruction: rewrite })
+    : localizeUi("ui.chat.messagemarks.rewritten");
   const bookmarkTitle = marks.bookmark?.label
     ? localizeUi("ui.chat.messagemarks.bookmarkedAs", { label: marks.bookmark.label })
     : localizeUi("ui.chat.messagemarks.bookmarked");
   return (
     <span className={cn("inline-flex items-center gap-1 align-middle", className)}>
+      {rewrite !== null && (
+        <span title={rewriteTitle} aria-label={rewriteTitle} role="img">
+          <WandSparkles size="0.7rem" className={iconClass} />
+        </span>
+      )}
       {marks.bookmark && (
         <span title={bookmarkTitle} aria-label={bookmarkTitle} role="img">
           <Bookmark size="0.7rem" className={iconClass} fill="currentColor" />

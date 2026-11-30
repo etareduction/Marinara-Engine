@@ -21,7 +21,7 @@ process.env.LOG_LEVEL = "silent";
 const { default: Fastify } = await import("../../../packages/server/node_modules/fastify/fastify.js");
 const { getDB, closeDB } = await import("../../../packages/server/src/db/connection.js");
 const { generateRoutes } = await import("../../../packages/server/src/routes/generate.routes.js");
-const { chatMessageRewriteRoutes, estimateAnswerTokens, redoRanges } =
+const { chatMessageRewriteRoutes, redoRanges, REWRITE_OUTPUT_TOKENS } =
   await import("../../../packages/server/src/routes/chat-message-rewrite.routes.js");
 const { createChatsStorage } = await import("../../../packages/server/src/services/storage/chats.storage.js");
 const { createCharactersStorage } = await import("../../../packages/server/src/services/storage/characters.storage.js");
@@ -307,12 +307,8 @@ try {
       },
     },
     {
-      name: "the answer gets room for every message, more for other alphabets, and more again when the model reasons",
+      name: "the answer gets one fixed cap, whatever the text or the reasoning, and never more than the model allows",
       async run() {
-        assert.ok(
-          estimateAnswerTokens("Привет, как дела? ".repeat(50)) > estimateAnswerTokens("Privet, kak dela? ".repeat(50)),
-          "Cyrillic text is counted as more tokens than the same length of Latin text",
-        );
         assert.deepEqual(
           redoRanges(
             [4, 5, 6, 8, 9].map((number) => ({ number })),
@@ -324,34 +320,41 @@ try {
           ],
           "a rewritten message splits the follow-up ranges",
         );
-        // Long replies, so the rewrite's own room is bigger than the chat's 4,096-token reply budget.
-        const long: Array<[string, string]> = Array.from({ length: 4 }, (_, index) => [
-          index % 2 ? "assistant" : "user",
-          `Scene ${index + 1}. ${"Mira watches the gate and the road beyond it. ".repeat(80)}`,
-        ]);
-        // A wide context, so fitting the prompt never has to shrink the room asked for.
-        const wide = await createConnectionsStorage(db).create({
-          name: "Wide fixture",
-          provider: "custom",
-          model: "fixture",
-          apiKey: "fixture",
-          baseUrl: `http://127.0.0.1:${address.port}/v1`,
-          maxContext: 400_000,
-        });
-        assert(wide);
-        const plain = await buildChat(long, "roleplay", wide.id);
-        const reasoning = await buildChat(long, "roleplay", wide.id);
-        await chats.patchMetadata(plain.chatId, { chatParameters: { reasoningEffort: null } });
-        await chats.patchMetadata(reasoning.chatId, { chatParameters: { reasoningEffort: "high" } });
-        const room = async (chatId: string) => {
-          const response = await rewrite(chatId, { kind: "last", count: 4 }, blocks([1, "Scene one, shorter."]));
-          assert.equal(response.statusCode, 200, response.body);
-          return requests.at(-1)!.maxTokens ?? 0;
+        // Wide contexts, so fitting the prompt never has to shrink the room asked for.
+        const wideConnection = async (model: string) => {
+          const created = await createConnectionsStorage(db).create({
+            name: `Wide ${model}`,
+            provider: "custom",
+            model,
+            apiKey: "fixture",
+            baseUrl: `http://127.0.0.1:${address.port}/v1`,
+            maxContext: 400_000,
+          });
+          assert(created);
+          return created.id;
         };
-        const without = await room(plain.chatId);
-        const withReasoning = await room(reasoning.chatId);
-        assert.ok(without > 4096, `the answer gets room for all four long messages (${without})`);
-        assert.equal(withReasoning, without * 4, "high effort adds three times the answer room for reasoning");
+        const fixture = await wideConnection("fixture");
+        const room = async (connectionId: string, chatParameters: Record<string, unknown>) => {
+          const { chatId } = await buildChat(
+            [
+              ["user", "Hi."],
+              ["assistant", "Hello."],
+            ],
+            "roleplay",
+            connectionId,
+          );
+          await chats.patchMetadata(chatId, { chatParameters });
+          const response = await rewrite(chatId, { kind: "last", count: 2 }, blocks([2, "Hello there."]));
+          assert.equal(response.statusCode, 200, response.body);
+          return requests.at(-1)!.maxTokens;
+        };
+        assert.equal(REWRITE_OUTPUT_TOKENS, 32_000);
+        assert.equal(await room(fixture, { reasoningEffort: null }), 32_000, "two short messages still get the cap");
+        assert.equal(await room(fixture, { reasoningEffort: "high" }), 32_000, "reasoning shares the same cap");
+        // gpt-4o's known output limit is 16,384 tokens; asking for more would be refused.
+        assert.equal(await room(await wideConnection("gpt-4o"), { reasoningEffort: null }), 16_384);
+        // A chat whose own reply budget is larger keeps it.
+        assert.equal(await room(fixture, { reasoningEffort: null, maxTokens: 40_000 }), 40_000);
       },
     },
     {

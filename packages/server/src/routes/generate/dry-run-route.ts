@@ -17,8 +17,6 @@ import {
   isStockMarinaraUniversalPreset,
   resolveProviderReasoningEffort,
   findKnownModel,
-  isClaudeStrictRequestModel,
-  isOpenAIGpt6AlwaysReasoningModel,
   type APIProvider,
   resolveMacros,
   DEFAULT_CONVERSATION_PROMPT,
@@ -534,16 +532,8 @@ function parsePresetChoices(value: unknown): Record<string, string | string[]> |
   }
 }
 
-/** The most visible-answer room a caller can ask for with minOutputTokens; reasoning room may add as much again. */
+/** The most answer room a caller can ask for with minOutputTokens. */
 const MIN_OUTPUT_TOKENS_CAP = 65_536;
-
-/** How much reasoning room to add per token of visible room a caller asked for, by reasoning effort. */
-function reasoningRoomFactor(effort: string | null | undefined): number {
-  if (effort === "low") return 1;
-  if (effort === "medium") return 2;
-  if (effort === "high") return 3;
-  return 4;
-}
 
 export async function registerDryRunRoute(app: FastifyInstance) {
   const chats = createChatsStorage(app.db);
@@ -2017,8 +2007,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     if (modePresetParameters) applyParameterOverrides(modePresetParameters);
     applyParameterOverrides(connectionParams);
     applyParameterOverrides(chatParams);
-    // A caller that needs a longer answer than one reply (a whole /rewrite batch) raises the room kept for its visible
-    // text, and the prompt is fitted around that room below. It never lowers the chat's own reply budget, and never
+    // A caller that needs a longer answer than one reply (a whole /rewrite batch) raises the room kept for it, reasoning
+    // included, and the prompt is fitted around that room below. It never lowers the chat's own reply budget, and never
     // asks for more than the model's known output limit, which the provider would refuse.
     const minOutputTokens =
       typeof body.minOutputTokens === "number" && Number.isFinite(body.minOutputTokens)
@@ -2419,20 +2409,6 @@ export async function registerDryRunRoute(app: FastifyInstance) {
 
     // enableThinking activates provider reasoning mode (separate from showing thoughts).
     const enableThinking = !!resolvedEffort;
-    // Reasoning tokens count against the same output limit as the visible text, so a caller's minOutputTokens gets room
-    // for the reasoning on top: more for a higher effort. Models that cannot stop reasoning (the provider sends "low"
-    // for them when thinking is off) count as low. Unused room costs nothing.
-    const alwaysReasons =
-      isClaudeStrictRequestModel(conn.model ?? "") || isOpenAIGpt6AlwaysReasoningModel(conn.model ?? "");
-    const roomEffort = resolvedEffort ?? (alwaysReasons ? "low" : null);
-    if (minOutputTokens > 0 && roomEffort) {
-      const withReasoning = Math.min(
-        minOutputTokens + Math.max(4096, minOutputTokens * reasoningRoomFactor(roomEffort)),
-        MIN_OUTPUT_TOKENS_CAP * 2,
-        knownMaxOutput ?? Infinity,
-      );
-      if (withReasoning > maxTokens) maxTokens = withReasoning;
-    }
     const providerReasoningEffort: ChatOptions["reasoningEffort"] =
       enabledParameters?.reasoningEffort === false
         ? undefined

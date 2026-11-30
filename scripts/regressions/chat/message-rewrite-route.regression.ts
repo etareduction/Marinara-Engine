@@ -136,6 +136,49 @@ try {
     post(`/api/chats/${chat.id}/messages/${messageId}/rewrite`, body, answer);
   let batchId = "";
 
+  /** A chat of its own, so "the newest batch" in one case never sees another case's rewrites. */
+  const newChat = async () => {
+    const own = await chats.create({
+      name: "Undo case",
+      mode: "roleplay",
+      characterIds: [mira.id],
+      connectionId: connection.id,
+      promptPresetId: preset.id,
+    });
+    assert(own);
+    await chats.patchMetadata(own.id, { enableAgents: false, enableTools: false, enableMemoryRecall: false });
+    await chats.createMessage({ chatId: own.id, role: "user", content: "We reach the gate." });
+    const message = await chats.createMessage({
+      chatId: own.id,
+      role: "assistant",
+      characterId: mira.id,
+      content: "Mira waves you through.",
+    });
+    assert(message);
+    return { chatId: own.id, messageId: message.id };
+  };
+  const rewriteIn = async (chatId: string, messageId: string, answer: string, batch?: string) => {
+    const response = await post(
+      `/api/chats/${chatId}/messages/${messageId}/rewrite`,
+      { instruction: "Make Mira hostile", ...(batch ? { batchId: batch } : {}) },
+      answer,
+    );
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().batchId as string;
+  };
+  const undoIn = (chatId: string, batch?: string) =>
+    post(`/api/chats/${chatId}/rewrite/undo`, batch ? { batchId: batch } : {});
+  /** What the user sees and keeps: the shown swipe and text, and every swipe's text in order. */
+  const state = async (messageId: string) => {
+    const message = await chats.getMessage(messageId);
+    assert(message);
+    return {
+      shown: message.activeSwipeIndex,
+      text: message.content,
+      swipes: (await swipes(messageId)).map((swipe) => swipe.content),
+    };
+  };
+
   await runNamedCases([
     {
       name: "a rewrite gets the card and the history before the message, and becomes the active, marked swipe",
@@ -287,6 +330,179 @@ try {
         assert.equal(response.statusCode, 502, response.body);
         assert.equal((await swipes(nod)).length, count);
         assert.equal((await chats.getMessage(nod))?.content, "She nods.");
+      },
+    },
+    {
+      name: "a regenerate after the rewrite stays, and stays shown, when the rewrite is undone",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        answers.push("Mira shrugs and steps aside.");
+        const regenerate = await app.inject({
+          method: "POST",
+          url: "/api/generate/",
+          payload: { chatId, regenerateMessageId: messageId },
+        });
+        assert.equal(regenerate.statusCode, 200, regenerate.body);
+        assert.ok(!regenerate.body.includes('"type":"error"'), regenerate.body);
+        const regenerated = (await swipes(messageId)).at(-1)!;
+        assert.equal(regenerated.content, "Mira shrugs and steps aside.");
+        assert.equal(regenerated.mark, undefined, "a regenerated swipe is not marked as a rewrite");
+        const undo = await undoIn(chatId, batch);
+        assert.equal(undo.statusCode, 200, undo.body);
+        assert.equal(undo.json().undone, 1);
+        assert.deepEqual(await state(messageId), {
+          shown: 1,
+          text: "Mira shrugs and steps aside.",
+          swipes: ["Mira waves you through.", "Mira shrugs and steps aside."],
+        });
+      },
+    },
+    {
+      name: "an edited or continued rewrite is kept, and the next undo moves on to the batch before",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        const older = await chats.createMessage({ chatId, role: "user", content: "Let us in." });
+        assert(older);
+        await rewriteIn(chatId, older.id, "Let us in, now.");
+        const newer = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        // An edit and a continue both rewrite the shown text through updateMessageContent.
+        await chats.updateMessageContent(messageId, "Mira blocks the gate. She draws her sword.");
+        const first = await undoIn(chatId);
+        assert.equal(first.statusCode, 200, first.body);
+        assert.equal(first.json().batchId, newer);
+        assert.deepEqual(first.json().kept, { edited: 1, onlySwipe: 0 });
+        assert.equal(first.json().undone, 0);
+        assert.deepEqual(await state(messageId), {
+          shown: 1,
+          text: "Mira blocks the gate. She draws her sword.",
+          swipes: ["Mira waves you through.", "Mira blocks the gate. She draws her sword."],
+        });
+        assert.equal((await swipes(messageId))[1]!.mark.kept, true);
+        const second = await undoIn(chatId);
+        assert.equal(second.statusCode, 200, second.body);
+        assert.equal(second.json().undone, 1, "the older batch is taken back next");
+        assert.deepEqual((await state(older.id)).swipes, ["Let us in."]);
+        assert.equal((await undoIn(chatId)).statusCode, 404, "a kept rewrite is not offered again");
+      },
+    },
+    {
+      name: "an edit made on another swipe after the rewrite survives the undo",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        await chats.setActiveSwipe(messageId, 0);
+        await chats.updateMessageContent(messageId, "Mira waves you through, smiling.");
+        const undo = await undoIn(chatId, batch);
+        assert.equal(undo.json().undone, 1, undo.body);
+        assert.deepEqual(await state(messageId), {
+          shown: 0,
+          text: "Mira waves you through, smiling.",
+          swipes: ["Mira waves you through, smiling."],
+        });
+      },
+    },
+    {
+      name: "a rewrite left as the message's only swipe is kept",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        await chats.removeSwipe(messageId, 0);
+        const undo = await undoIn(chatId, batch);
+        assert.equal(undo.statusCode, 200, undo.body);
+        assert.deepEqual(undo.json().kept, { edited: 0, onlySwipe: 1 });
+        assert.deepEqual(await state(messageId), {
+          shown: 0,
+          text: "Mira blocks the gate.",
+          swipes: ["Mira blocks the gate."],
+        });
+      },
+    },
+    {
+      name: "with the earlier swipe deleted after the rewrite, undo removes only the rewrite",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        await chats.addSwipe(messageId, "Mira nods you through.", false);
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        await chats.removeSwipe(messageId, 1);
+        const undo = await undoIn(chatId, batch);
+        assert.equal(undo.json().undone, 1, undo.body);
+        assert.deepEqual(await state(messageId), {
+          shown: 0,
+          text: "Mira waves you through.",
+          swipes: ["Mira waves you through."],
+        });
+      },
+    },
+    {
+      name: "two rewrites of one message can be undone in either order",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        await chats.addSwipe(messageId, "Mira nods you through.", false);
+        await chats.setActiveSwipe(messageId, 0);
+        const first = await rewriteIn(chatId, messageId, "Mira frowns at you.");
+        const second = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        const older = await undoIn(chatId, first);
+        assert.equal(older.json().undone, 1, older.body);
+        assert.deepEqual(await state(messageId), {
+          shown: 2,
+          text: "Mira blocks the gate.",
+          swipes: ["Mira waves you through.", "Mira nods you through.", "Mira blocks the gate."],
+        });
+        const newer = await undoIn(chatId, second);
+        assert.equal(newer.json().undone, 1, newer.body);
+        const after = await state(messageId);
+        assert.deepEqual(after.swipes, ["Mira waves you through.", "Mira nods you through."]);
+        assert.equal(after.text, after.swipes[after.shown ?? 0], "the shown text is one of the swipes kept");
+      },
+    },
+    {
+      name: "two undos sent at once take the batch back once and remove nothing else",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        await chats.addSwipe(messageId, "Mira nods you through.", false);
+        await chats.setActiveSwipe(messageId, 0);
+        const second = await chats.createMessage({ chatId, role: "user", content: "Let us in." });
+        assert(second);
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        await rewriteIn(chatId, second.id, "Let us in, now.", batch);
+        const results = await Promise.all([undoIn(chatId, batch), undoIn(chatId, batch)]);
+        const undone = results.reduce(
+          (sum, response) => sum + (response.statusCode === 200 ? response.json().undone : 0),
+          0,
+        );
+        assert.equal(undone, 2, results.map((response) => response.body).join(" | "));
+        assert.deepEqual(await state(messageId), {
+          shown: 0,
+          text: "Mira waves you through.",
+          swipes: ["Mira waves you through.", "Mira nods you through."],
+        });
+        assert.deepEqual((await state(second.id)).swipes, ["Let us in."]);
+      },
+    },
+    {
+      name: "a rewrite saved without a text hash is kept rather than guessed",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        const { contentHash: _dropped, ...legacy } = (await swipes(messageId))[1]!.mark;
+        await chats.updateMessageExtraForSwipe(messageId, 1, { modelRewrite: legacy });
+        const undo = await undoIn(chatId, batch);
+        assert.deepEqual(undo.json().kept, { edited: 1, onlySwipe: 0 }, undo.body);
+        assert.deepEqual((await state(messageId)).swipes, ["Mira waves you through.", "Mira blocks the gate."]);
+      },
+    },
+    {
+      name: "removing a swipe by its row id leaves a different swipe at that index alone",
+      async run() {
+        const { messageId } = await newChat();
+        await chats.addSwipe(messageId, "Mira nods you through.", false);
+        const [first, second] = (await chats.getSwipes(messageId)) as Array<{ id: string; index: number }>;
+        assert(first && second);
+        assert.equal(await chats.removeSwipe(messageId, 1, first.id), null, "the row at index 1 is not the one named");
+        assert.deepEqual((await state(messageId)).swipes, ["Mira waves you through.", "Mira nods you through."]);
+        assert.ok(await chats.removeSwipe(messageId, 1, second.id), "the named row is removed");
+        assert.deepEqual((await state(messageId)).swipes, ["Mira waves you through."]);
       },
     },
   ]);

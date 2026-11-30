@@ -3640,7 +3640,11 @@ export function createChatsStorage(db: DB) {
       return switched?.message ?? null;
     },
 
-    async removeSwipe(messageId: string, index: number) {
+    /**
+     * Remove one swipe of a message, never its last one. With `expectedSwipeId`, nothing is removed unless the swipe
+     * at `index` is still that row when the message's queue is held, so a swipe that moved into the index is safe.
+     */
+    async removeSwipe(messageId: string, index: number, expectedSwipeId?: string) {
       const removed = await withInterruptionQueue([messageId], async (locked) => {
         const msg = await this.getMessage(messageId);
         if (!msg) return null;
@@ -3648,6 +3652,7 @@ export function createChatsStorage(db: DB) {
         const swipes = await this.getSwipes(messageId);
         const target = swipes.find((s: any) => s.index === index);
         if (!target || swipes.length <= 1) return null;
+        if (expectedSwipeId !== undefined && target.id !== expectedSwipeId) return null;
 
         const remaining = swipes.filter((s: any) => s.index !== index);
         const currentExtra = parseExtraRecord(msg.extra);

@@ -157,7 +157,9 @@ To take back a whole rewrite at once, send:
 /rewrite undo
 ```
 
-It removes every swipe of the latest `/rewrite` and shows the swipe each message showed before. Send it again to take back the rewrite before that. To go back on one message only, click **Previous swipe** on it. See [Swipes](messages.md#swipes-alternate-replies).
+It removes every swipe of the latest `/rewrite` and shows the swipe each message showed before. Other swipes stay. A swipe you generated after the rewrite stays too. Send it again to take back the rewrite before that. To go back on one message only, click **Previous swipe** on it. See [Swipes](messages.md#swipes-alternate-replies).
+
+Undo never removes a rewrite you changed afterwards, for example by editing it or with `/continue`. It keeps that swipe and tells you. It also keeps a rewrite that is the only swipe left on its message.
 
 If it did not work: "Wait for the current reply to finish" means a reply is still being written. Wait for it, then send `/rewrite` again. "The model found nothing to rewrite" means it picked no messages. Add a count or range to choose them yourself.
 

@@ -6,6 +6,7 @@
 // and saved as a new swipe marked with its batch, so the original stays one swipe back and a whole batch can be
 // undone at once. Messages are rewritten one request at a time, oldest first, so each one reads the earlier
 // messages as already rewritten.
+import { createHash } from "node:crypto";
 import { extractLeadingThinkingBlocks } from "@marinara-engine/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
@@ -44,21 +45,33 @@ const INSTRUCTION_ERROR = "An instruction of 1 to 4000 characters is required";
 export interface ModelRewriteMark {
   batchId: string;
   instruction: string;
-  /** The swipe that was showing before the rewrite, which undo shows again. */
+  /** The swipe that was showing before the rewrite, which undo shows again: its row id, and its index then. */
+  previousSwipeId?: string;
   previousSwipeIndex: number;
+  /** The rewrite's text as saved. Undo removes the swipe only while its text is still exactly this. */
+  contentHash?: string;
+  /** Undo found the swipe edited, or the message's only swipe, and kept it. Later undos pass it by. */
+  kept?: true;
   rewrittenAt: string;
+}
+
+export function hashRewriteContent(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
 function readModelRewriteMark(extra: unknown): ModelRewriteMark | null {
   const mark = parseExtra(extra).modelRewrite;
   if (!mark || typeof mark !== "object" || Array.isArray(mark)) return null;
-  const { batchId, instruction, previousSwipeIndex, rewrittenAt } = mark as Record<string, unknown>;
-  if (typeof batchId !== "string" || typeof rewrittenAt !== "string") return null;
+  const fields = mark as Record<string, unknown>;
+  if (typeof fields.batchId !== "string" || typeof fields.rewrittenAt !== "string") return null;
   return {
-    batchId,
-    instruction: typeof instruction === "string" ? instruction : "",
-    previousSwipeIndex: typeof previousSwipeIndex === "number" ? previousSwipeIndex : 0,
-    rewrittenAt,
+    batchId: fields.batchId,
+    instruction: typeof fields.instruction === "string" ? fields.instruction : "",
+    ...(typeof fields.previousSwipeId === "string" ? { previousSwipeId: fields.previousSwipeId } : {}),
+    previousSwipeIndex: typeof fields.previousSwipeIndex === "number" ? fields.previousSwipeIndex : 0,
+    ...(typeof fields.contentHash === "string" ? { contentHash: fields.contentHash } : {}),
+    ...(fields.kept === true ? { kept: true as const } : {}),
+    rewrittenAt: fields.rewrittenAt,
   };
 }
 
@@ -204,11 +217,18 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
       if (!rewritten) return reply.status(502).send({ error: "The model returned an empty rewrite" });
 
       const previousSwipeIndex = message.activeSwipeIndex ?? 0;
+      const previousSwipe = ((await chats.getSwipes(messageId)) as Array<{ id: string; index: number }>).find(
+        (swipe) => swipe.index === previousSwipeIndex,
+      );
       const created = await chats.addSwipe(messageId, rewritten, false);
+      // addSwipe can reshape a user message's text (typed commands), so the hash is of the text it saved.
+      const saved = await chats.getMessage(messageId);
       const mark: ModelRewriteMark = {
         batchId,
         instruction,
+        ...(previousSwipe ? { previousSwipeId: previousSwipe.id } : {}),
         previousSwipeIndex,
+        contentHash: hashRewriteContent(saved?.content ?? rewritten),
         rewrittenAt: new Date().toISOString(),
       };
       await chats.updateMessageExtraForSwipe(messageId, created.index, { modelRewrite: mark });
@@ -318,8 +338,10 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
 
   /**
    * POST /api/chats/:chatId/rewrite/undo
-   * Removes every swipe of one rewrite batch (the newest unless `batchId` names one) and shows again the swipe each
-   * message showed before. A rewrite that is its message's only swipe left stays.
+   * Takes back one rewrite batch: the newest one that still has swipes to take back, unless `batchId` names one.
+   * For each of its swipes, the message first shows again the swipe it showed before the rewrite (when the rewrite
+   * is showing), then the rewrite's swipe is removed. Nothing else is removed. A rewrite whose text changed since
+   * (an edit, a continue) or that is its message's only swipe stays, marked as kept, and is counted in `kept`.
    */
   app.post<{ Params: { chatId: string } }>("/:chatId/rewrite/undo", async (req, reply) => {
     const parsed = undoSchema.safeParse(req.body ?? {});
@@ -327,13 +349,14 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
     const { chatId } = req.params;
     if (!(await chats.getById(chatId))) return notFound(reply, "Chat not found");
 
+    type SwipeRow = { id: string; index: number; content: string; extra?: unknown };
     const all = await chats.listMessages(chatId);
     const swipesByMessage = await chats.getSwipesByMessageId(all.map((row) => row.id));
-    const rewrites: Array<{ messageId: string; index: number; mark: ModelRewriteMark }> = [];
+    const rewrites: Array<{ messageId: string; swipeId: string; mark: ModelRewriteMark }> = [];
     for (const [messageId, swipes] of swipesByMessage) {
-      for (const swipe of swipes as Array<{ index: number; extra?: unknown }>) {
+      for (const swipe of swipes as SwipeRow[]) {
         const mark = readModelRewriteMark(swipe.extra);
-        if (mark) rewrites.push({ messageId, index: swipe.index, mark });
+        if (mark && !mark.kept) rewrites.push({ messageId, swipeId: swipe.id, mark });
       }
     }
     const newest = rewrites.reduce<(typeof rewrites)[number] | null>(
@@ -344,21 +367,47 @@ export async function chatMessageRewriteRoutes(app: FastifyInstance) {
     const batch = rewrites.filter((entry) => entry.mark.batchId === batchId);
     if (!batchId || batch.length === 0) return notFound(reply, "There is no rewrite to undo");
 
+    /** The rewrite swipe as it is now, with its current text, if it is still this batch's and still undoable. */
+    const currentRewrite = async (messageId: string, swipeId: string) => {
+      const swipes = (await chats.getSwipes(messageId)) as SwipeRow[];
+      const row = swipes.find((swipe) => swipe.id === swipeId);
+      const mark = row ? readModelRewriteMark(row.extra) : null;
+      const message = row ? await chats.getMessage(messageId) : null;
+      if (!row || !mark || !message || mark.batchId !== batchId || mark.kept) return null;
+      const showing = (message.activeSwipeIndex ?? 0) === row.index;
+      // The message row holds the text of the swipe it shows; an edit or a continue changes that text first.
+      const unchanged =
+        !!mark.contentHash && hashRewriteContent(showing ? message.content : row.content) === mark.contentHash;
+      return { row, mark, swipes, showing, unchanged };
+    };
+
     let undone = 0;
-    // Highest index first, so removing one swipe never moves another swipe of the batch on the same message.
-    batch.sort((a, b) => b.index - a.index);
+    const kept = { edited: 0, onlySwipe: 0 };
     for (const entry of batch) {
-      const before = await chats.getMessage(entry.messageId);
-      if (!before) continue;
-      const wasShowing = (before.activeSwipeIndex ?? 0) === entry.index;
-      const updated = await chats.removeSwipe(entry.messageId, entry.index);
-      if (!updated) continue;
-      undone += 1;
-      if (!wasShowing) continue;
-      const { previousSwipeIndex } = entry.mark;
-      const target = previousSwipeIndex > entry.index ? previousSwipeIndex - 1 : previousSwipeIndex;
-      if ((updated.activeSwipeIndex ?? 0) !== target) await chats.setActiveSwipe(entry.messageId, target);
+      let found = await currentRewrite(entry.messageId, entry.swipeId);
+      if (!found) continue;
+      if (found.unchanged && found.swipes.length > 1 && found.showing) {
+        // Show the earlier swipe first, so removing the rewrite never passes through a third swipe.
+        const { mark, row, swipes } = found;
+        const previous = mark.previousSwipeId
+          ? swipes.find((swipe) => swipe.id === mark.previousSwipeId)
+          : swipes.find((swipe) => swipe.index === mark.previousSwipeIndex && swipe.id !== row.id);
+        if (previous) await chats.setActiveSwipe(entry.messageId, previous.index);
+        // Read it again: switching saved the shown text onto the rewrite's row, edits included.
+        found = await currentRewrite(entry.messageId, entry.swipeId);
+        if (!found) continue;
+      }
+      if (!found.unchanged || found.swipes.length <= 1) {
+        await chats.updateMessageExtraForSwipe(entry.messageId, found.row.index, {
+          modelRewrite: { ...found.mark, kept: true },
+        });
+        if (found.unchanged) kept.onlySwipe += 1;
+        else kept.edited += 1;
+        continue;
+      }
+      // By row id: if another swipe has moved into this index meanwhile, nothing is removed.
+      if (await chats.removeSwipe(entry.messageId, found.row.index, found.row.id)) undone += 1;
     }
-    return { batchId, instruction: batch[0]!.mark.instruction, undone };
+    return { batchId, instruction: batch[0]!.mark.instruction, undone, kept };
   });
 }

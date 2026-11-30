@@ -716,8 +716,21 @@ export function selectRewriteMessageIds(
 /** Takes back the latest /rewrite of the chat: its swipes go and each message shows its earlier swipe again. */
 async function undoChatRewrite(ctx: SlashCommandContext): Promise<SlashCommandResult> {
   try {
-    const result: { undone: number } = await api.post(`/chats/${ctx.chatId}/rewrite/undo`, {});
-    toast.success(await translateSlash("ui.chat.slash.rewrite.undone", { count: result.undone }));
+    const result: { undone: number; kept?: { edited?: number; onlySwipe?: number } } = await api.post(
+      `/chats/${ctx.chatId}/rewrite/undo`,
+      {},
+    );
+    const edited = result.kept?.edited ?? 0;
+    const onlySwipe = result.kept?.onlySwipe ?? 0;
+    if (result.undone > 0) {
+      toast.success(await translateSlash("ui.chat.slash.rewrite.undone", { count: result.undone }));
+    }
+    // A rewrite edited since, or left as its message's only swipe, is never removed; say which stayed.
+    if (edited > 0) toast.info(await translateSlash("ui.chat.slash.rewrite.keptEdited", { count: edited }));
+    if (onlySwipe > 0) toast.info(await translateSlash("ui.chat.slash.rewrite.keptOnlySwipe", { count: onlySwipe }));
+    if (result.undone === 0 && edited === 0 && onlySwipe === 0) {
+      return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.nothingToUndo") };
+    }
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return { handled: true, feedback: await translateSlash("ui.chat.slash.rewrite.nothingToUndo") };

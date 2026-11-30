@@ -1071,11 +1071,18 @@ export interface MessageExtra {
   proseGuardianRewrittenText?: string | null;
   /** Timestamp for the last post-processing rewrite applied to this message. */
   proseGuardianRewrittenAt?: string | null;
-  /** Set on a swipe that /rewrite wrote: its batch (undone together), the instruction, and the swipe shown before. */
+  /**
+   * Set on a swipe that /rewrite wrote: its batch (undone together), the instruction, the swipe shown before, and a
+   * hash of the saved text so undo never removes a rewrite edited since. `kept` means undo found it edited, or the
+   * message's only swipe, and left it.
+   */
   modelRewrite?: {
     batchId: string;
     instruction: string;
+    previousSwipeId?: string;
     previousSwipeIndex: number;
+    contentHash?: string;
+    kept?: true;
     rewrittenAt: string;
   } | null;
   /**

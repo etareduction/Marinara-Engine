@@ -1,8 +1,9 @@
 // The routes behind /rewrite, run through the real reply prompt (POST /api/generate/dryRun) against a fake
-// OpenAI-compatible model: a rewrite sees the character card and the history before the message but nothing after
-// it, becomes the message's active swipe marked with its batch, and keeps the original; the plan route returns the
-// messages the model names; undo takes a whole batch back and shows each message's earlier swipe again; refused
-// requests and empty answers change nothing. Uses a fresh database in a temporary folder.
+// OpenAI-compatible model. A rewrite is one model call: the prompt holds the character card and the history before
+// the first message in scope, the messages in scope come once, in the task, and every changed message the answer
+// returns becomes an active swipe of one batch. Answers cut off by their room, messages left out or returned
+// unchanged, and refused requests save nothing for those messages. Undo takes a batch back without ever removing
+// another swipe or a rewrite edited since. Uses a fresh database in a temporary folder.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -36,21 +37,24 @@ app.decorate("activeGenerations", new Map());
 await app.register(generateRoutes, { prefix: "/api/generate" });
 await app.register(chatMessageRewriteRoutes, { prefix: "/api/chats" });
 
-/** Every prompt the model received, its messages joined, and the answers it gives, in order. */
-const prompts: string[] = [];
+/** Every request the model received (its messages joined, and its output room), and the answers it gives, in order. */
+const requests: Array<{ prompt: string; maxTokens: number | undefined }> = [];
 const answers: string[] = [];
 const model = createServer(async (request, response) => {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
     stream?: boolean;
+    max_tokens?: number;
+    max_completion_tokens?: number;
     messages: Array<{ content: unknown }>;
   };
-  prompts.push(
-    body.messages
+  requests.push({
+    prompt: body.messages
       .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
       .join("\n"),
-  );
+    maxTokens: body.max_tokens ?? body.max_completion_tokens,
+  });
   const content = answers.shift() ?? "";
   if (body.stream) {
     response.writeHead(200, { "content-type": "text/event-stream" });
@@ -67,6 +71,8 @@ const post = (url: string, payload: Record<string, unknown>, answer?: string) =>
   if (answer !== undefined) answers.push(answer);
   return app.inject({ method: "POST", url, payload });
 };
+const blocks = (...rewrites: Array<[number, string]>) =>
+  rewrites.map(([number, text]) => `<rewrite number="${number}">\n${text}\n</rewrite>`).join("\n");
 const swipes = async (messageId: string) =>
   (await chats.getSwipes(messageId))
     .sort((a: { index: number }, b: { index: number }) => a.index - b.index)
@@ -74,6 +80,17 @@ const swipes = async (messageId: string) =>
       content: swipe.content,
       mark: (typeof swipe.extra === "string" ? JSON.parse(swipe.extra) : (swipe.extra ?? {})).modelRewrite,
     }));
+/** What the user sees and keeps: the shown swipe and text, and every swipe's text in order. */
+const state = async (messageId: string) => {
+  const message = await chats.getMessage(messageId);
+  assert(message);
+  return {
+    shown: message.activeSwipeIndex,
+    text: message.content,
+    swipes: (await swipes(messageId)).map((swipe) => swipe.content),
+  };
+};
+const count = (text: string, part: string) => text.split(part).length - 1;
 
 try {
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
@@ -86,7 +103,6 @@ try {
     apiKey: "fixture",
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     maxContext: 32_768,
-    maxTokensOverride: 1024,
   });
   assert(connection);
   const mira = await createCharactersStorage(db).create(
@@ -106,230 +122,249 @@ try {
       markerConfig: { type },
     });
   }
-  const chat = await chats.create({
-    name: "Gate",
-    mode: "roleplay",
-    characterIds: [mira.id],
-    connectionId: connection.id,
-    promptPresetId: preset.id,
-  });
-  assert(chat);
-  await chats.patchMetadata(chat.id, { enableAgents: false, enableTools: false, enableMemoryRecall: false });
-  const say = async (role: string, content: string) => {
-    const message = await chats.createMessage({
-      chatId: chat.id,
-      role,
-      characterId: role === "assistant" ? mira.id : null,
-      content,
-    });
-    assert(message);
-    return message.id;
-  };
-  const aside = await say("user", "(OOC: this line is hidden from the AI.)");
-  await chats.updateMessageExtra(aside, { hiddenFromAI: true });
-  await say("user", "We reach the gate.");
-  const greet = await say("assistant", "Mira smiles and waves you through.");
-  const thank = await say("user", "Thanks, Mira!");
-  const nod = await say("assistant", "She nods.");
-  const note = await say("system", "Scene note.");
-  const rewrite = (messageId: string, body: Record<string, unknown>, answer?: string) =>
-    post(`/api/chats/${chat.id}/messages/${messageId}/rewrite`, body, answer);
-  let batchId = "";
 
-  /** A chat of its own, so "the newest batch" in one case never sees another case's rewrites. */
-  const newChat = async () => {
-    const own = await chats.create({
-      name: "Undo case",
-      mode: "roleplay",
+  /** A chat of its own with these messages; returns the chat and the message ids in order. */
+  const buildChat = async (lines: Array<[string, string]>, mode = "roleplay") => {
+    const chat = await chats.create({
+      name: "Rewrite case",
+      mode,
       characterIds: [mira.id],
       connectionId: connection.id,
       promptPresetId: preset.id,
     });
-    assert(own);
-    await chats.patchMetadata(own.id, { enableAgents: false, enableTools: false, enableMemoryRecall: false });
-    await chats.createMessage({ chatId: own.id, role: "user", content: "We reach the gate." });
-    const message = await chats.createMessage({
-      chatId: own.id,
-      role: "assistant",
-      characterId: mira.id,
-      content: "Mira waves you through.",
-    });
-    assert(message);
-    return { chatId: own.id, messageId: message.id };
+    assert(chat);
+    await chats.patchMetadata(chat.id, { enableAgents: false, enableTools: false, enableMemoryRecall: false });
+    const ids: string[] = [];
+    for (const [role, content] of lines) {
+      const message = await chats.createMessage({
+        chatId: chat.id,
+        role,
+        characterId: role === "assistant" ? mira.id : null,
+        content,
+      });
+      assert(message);
+      ids.push(message.id);
+    }
+    return { chatId: chat.id, ids };
   };
-  const rewriteIn = async (chatId: string, messageId: string, answer: string, batch?: string) => {
-    const response = await post(
-      `/api/chats/${chatId}/messages/${messageId}/rewrite`,
-      { instruction: "Make Mira hostile", ...(batch ? { batchId: batch } : {}) },
-      answer,
-    );
+  /** Messages 1 to 6: a hidden aside, then the gate scene, then a system note. */
+  const gateChat = async () => {
+    const built = await buildChat([
+      ["user", "(OOC: this line is hidden from the AI.)"],
+      ["user", "We reach the gate."],
+      ["assistant", "Mira smiles and waves you through."],
+      ["user", "Thanks, Mira!"],
+      ["assistant", "She nods."],
+      ["system", "Scene note."],
+    ]);
+    await chats.updateMessageExtra(built.ids[0]!, { hiddenFromAI: true });
+    return built;
+  };
+  const rewrite = (chatId: string, target: Record<string, unknown>, answer?: string) =>
+    post(`/api/chats/${chatId}/rewrite`, { instruction: "Make Mira hostile", target }, answer);
+
+  /** For the undo cases: a chat ending in a reply, and a one-message rewrite of any message in it. */
+  const newChat = async () => {
+    const { chatId, ids } = await buildChat([
+      ["user", "We reach the gate."],
+      ["assistant", "Mira waves you through."],
+    ]);
+    return { chatId, messageId: ids[1]! };
+  };
+  const numberOf = async (chatId: string, messageId: string) =>
+    (await chats.listMessages(chatId)).findIndex((row) => row.id === messageId) + 1;
+  const rewriteIn = async (chatId: string, messageId: string, text: string) => {
+    const number = await numberOf(chatId, messageId);
+    const response = await rewrite(chatId, { kind: "range", start: number, end: number }, blocks([number, text]));
     assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().rewritten.length, 1, response.body);
     return response.json().batchId as string;
   };
   const undoIn = (chatId: string, batch?: string) =>
     post(`/api/chats/${chatId}/rewrite/undo`, batch ? { batchId: batch } : {});
-  /** What the user sees and keeps: the shown swipe and text, and every swipe's text in order. */
-  const state = async (messageId: string) => {
-    const message = await chats.getMessage(messageId);
-    assert(message);
-    return {
-      shown: message.activeSwipeIndex,
-      text: message.content,
-      swipes: (await swipes(messageId)).map((swipe) => swipe.content),
-    };
-  };
+  const numbers = (body: { rewritten: Array<{ number: number }> }) => body.rewritten.map((entry) => entry.number);
 
   await runNamedCases([
     {
-      name: "a rewrite gets the card and the history before the message, and becomes the active, marked swipe",
+      name: "one model call rewrites a counted range: card, history before it, each message once, one batch",
       async run() {
+        const { chatId, ids } = await gateChat();
+        const before = requests.length;
         const response = await rewrite(
-          greet,
-          { instruction: "Make Mira hostile" },
-          "<think>She should refuse.</think>```\nMira scowls and blocks the gate.\n```",
+          chatId,
+          { kind: "last", count: 2 },
+          `<think>Both turn cold.</think>${blocks([4, "Fine. Go around, then."], [5, "```\nShe glares and bars the way.\n```"])}`,
+        );
+        assert.equal(response.statusCode, 200, response.body);
+        assert.equal(requests.length, before + 1, "the whole rewrite is one request");
+        const { prompt, maxTokens } = requests.at(-1)!;
+        assert.ok(prompt.includes("MIRA_CARD"), "the character card is in the prompt");
+        assert.ok(prompt.includes("Mira smiles and waves you through."), "the history before the range is sent");
+        assert.match(prompt, /<message number="4" speaker="User" rewrite="yes">\nThanks, Mira!\n<\/message>/);
+        assert.match(prompt, /<message number="5" speaker="Mira" rewrite="yes">\nShe nods\.\n<\/message>/);
+        assert.equal(count(prompt, "Thanks, Mira!"), 1, "a message in scope is sent once, not also in the history");
+        assert.equal(count(prompt, "She nods."), 1);
+        assert.ok(!prompt.includes("hidden from the AI"), "a hidden message is not sent");
+        assert.ok(!prompt.includes("Scene note."), "a system message is not offered");
+        assert.match(prompt, /Make Mira hostile/);
+        assert.ok((maxTokens ?? 0) >= 1024, `the answer gets room for every message (${maxTokens})`);
+        const body = response.json();
+        assert.deepEqual(numbers(body), [4, 5]);
+        assert.deepEqual([body.unchanged, body.missing, body.cutOff], [[], [], []]);
+        assert.ok(body.batchId);
+        assert.deepEqual(await state(ids[3]!), {
+          shown: 1,
+          text: "Fine. Go around, then.",
+          swipes: ["Thanks, Mira!", "Fine. Go around, then."],
+        });
+        const nod = await swipes(ids[4]!);
+        assert.deepEqual(
+          nod.map((swipe) => swipe.content),
+          ["She nods.", "She glares and bars the way."],
+          "reasoning and a fence inside a block are removed",
+        );
+        assert.equal(nod[0]!.mark, undefined, "the original is not marked");
+        assert.equal(nod[1]!.mark.batchId, body.batchId);
+        assert.equal(nod[1]!.mark.instruction, "Make Mira hostile");
+        assert.equal((await swipes(ids[3]!))[1]!.mark.batchId, body.batchId, "both swipes share one batch");
+      },
+    },
+    {
+      name: "a ranged rewrite shows a few later messages as context only, and only the range changes",
+      async run() {
+        const { chatId, ids } = await gateChat();
+        const response = await rewrite(
+          chatId,
+          { kind: "range", start: 3, end: 3 },
+          blocks([3, "Mira scowls and blocks the gate."], [4, "Not asked for."]),
+        );
+        assert.equal(response.statusCode, 200, response.body);
+        const { prompt } = requests.at(-1)!;
+        assert.match(prompt, /<message number="3" speaker="Mira" rewrite="yes">/);
+        assert.match(prompt, /<message number="4" speaker="User" rewrite="no">\nThanks, Mira!/);
+        assert.match(prompt, /<message number="5" speaker="Mira" rewrite="no">/);
+        assert.deepEqual(numbers(response.json()), [3]);
+        assert.deepEqual((await state(ids[3]!)).swipes, ["Thanks, Mira!"], "a context message is never rewritten");
+      },
+    },
+    {
+      name: "with no count the same call chooses, and nothing outside the candidates is saved",
+      async run() {
+        const { chatId, ids } = await gateChat();
+        const before = requests.length;
+        const response = await rewrite(
+          chatId,
+          { kind: "auto" },
+          blocks([3, "Mira scowls."], [5, "She glares."], [1, "Hidden one."], [99, "No such message."]),
+        );
+        assert.equal(response.statusCode, 200, response.body);
+        assert.equal(requests.length, before + 1, "choosing and rewriting is one request");
+        const { prompt } = requests.at(-1)!;
+        assert.match(prompt, /Decide which of them have to change/);
+        assert.match(prompt, /<message number="2" speaker="User" rewrite="yes">/);
+        assert.deepEqual(numbers(response.json()), [3, 5]);
+        assert.deepEqual((await state(ids[0]!)).swipes, ["(OOC: this line is hidden from the AI.)"]);
+        const none = await rewrite(chatId, { kind: "auto" }, "<no_changes/>");
+        assert.equal(none.statusCode, 200, none.body);
+        assert.deepEqual([none.json().batchId, none.json().rewritten], [null, []]);
+      },
+    },
+    {
+      name: "an answer cut off by its room saves the finished messages and names the rest",
+      async run() {
+        const { chatId, ids } = await gateChat();
+        const response = await rewrite(
+          chatId,
+          { kind: "last", count: 2 },
+          `${blocks([4, "Fine. Go around, then."])}\n<rewrite number="5">\nShe glares and`,
         );
         assert.equal(response.statusCode, 200, response.body);
         const body = response.json();
-        batchId = body.batchId;
-        assert.ok(batchId, "a new batch is started");
-        assert.equal(body.message.content, "Mira scowls and blocks the gate.", "reasoning and the fence are removed");
-        const prompt = prompts.at(-1)!;
-        assert.ok(prompt.includes("MIRA_CARD"), "the character card is in the prompt");
-        assert.ok(prompt.includes("We reach the gate."), "earlier history is in the prompt");
-        assert.match(prompt, /Make Mira hostile/);
-        assert.match(prompt, /<message_to_rewrite>\nMira smiles and waves you through\.\n<\/message_to_rewrite>/);
-        for (const absent of ["Thanks, Mira!", "She nods.", "hidden from the AI"]) {
-          assert.ok(!prompt.includes(absent), `the prompt leaves out "${absent}"`);
-        }
-        const saved = await swipes(greet);
-        assert.deepEqual(
-          saved.map((swipe) => swipe.content),
-          ["Mira smiles and waves you through.", "Mira scowls and blocks the gate."],
-        );
-        assert.equal(saved[0]!.mark, undefined, "the original is not marked");
-        assert.equal(saved[1]!.mark.batchId, batchId);
-        assert.equal(saved[1]!.mark.instruction, "Make Mira hostile");
-        assert.equal(saved[1]!.mark.previousSwipeIndex, 0);
+        assert.deepEqual(numbers(body), [4]);
+        assert.deepEqual(body.cutOff, [5]);
+        assert.deepEqual(body.missing, []);
+        assert.deepEqual((await state(ids[4]!)).swipes, ["She nods."], "a cut-off block is never saved");
       },
     },
     {
-      name: "the next message joins the batch and reads the earlier message as rewritten; user messages too",
+      name: "a message left out or returned unchanged stays as it was",
       async run() {
-        const response = await rewrite(thank, { instruction: "Make Mira hostile", batchId }, "Fine, we'll go around.");
+        const { chatId, ids } = await gateChat();
+        const response = await rewrite(chatId, { kind: "last", count: 2 }, blocks([4, "Thanks, Mira!"]));
         assert.equal(response.statusCode, 200, response.body);
-        assert.equal(response.json().batchId, batchId);
-        const prompt = prompts.at(-1)!;
-        assert.ok(prompt.includes("Mira scowls and blocks the gate."), "the earlier rewrite is sent");
-        assert.ok(!prompt.includes("Mira smiles"), "the replaced swipe is not sent");
-        const saved = await swipes(thank);
-        assert.deepEqual(
-          saved.map((swipe) => swipe.content),
-          ["Thanks, Mira!", "Fine, we'll go around."],
-        );
-        assert.equal(saved[1]!.mark.batchId, batchId);
-      },
-    },
-    {
-      name: "the plan returns the messages the model names, from the visible recent ones",
-      async run() {
-        const response = await post(
-          `/api/chats/${chat.id}/rewrite/plan`,
-          { instruction: "Make it rain" },
-          '{"messages": [3, 5, 1, 99]}',
-        );
-        assert.equal(response.statusCode, 200, response.body);
-        assert.deepEqual(response.json(), { messageIds: [greet, nod], numbers: [3, 5] });
-        const prompt = prompts.at(-1)!;
-        assert.ok(prompt.includes("MIRA_CARD"), "the plan reads the chat's reply prompt");
-        assert.match(prompt, /#5 Mira: She nods\./);
-        assert.match(prompt, /Make it rain/);
-        assert.ok(!prompt.includes("#1 "), "a hidden message is not offered");
-        assert.ok(!prompt.includes("#6 "), "a system message is not offered");
-      },
-    },
-    {
-      name: "undo takes the whole latest batch back, and then there is nothing left to undo",
-      async run() {
-        const response = await post(`/api/chats/${chat.id}/rewrite/undo`, {});
-        assert.equal(response.statusCode, 200, response.body);
-        assert.equal(response.json().undone, 2);
-        assert.deepEqual(
-          (await swipes(greet)).map((swipe) => swipe.content),
-          ["Mira smiles and waves you through."],
-        );
-        assert.equal((await chats.getMessage(thank))?.content, "Thanks, Mira!");
-        const again = await post(`/api/chats/${chat.id}/rewrite/undo`, {});
-        assert.equal(again.statusCode, 404, again.body);
-      },
-    },
-    {
-      name: "undo shows the swipe that was showing before the rewrite",
-      async run() {
-        await chats.addSwipe(nod, "She nods slowly.", false);
-        await chats.setActiveSwipe(nod, 0);
-        const response = await rewrite(nod, { instruction: "Shorter" }, "Nod.");
-        assert.equal(response.statusCode, 200, response.body);
-        assert.equal(response.json().message.activeSwipeIndex, 2);
-        const undo = await post(`/api/chats/${chat.id}/rewrite/undo`, { batchId: response.json().batchId });
-        assert.equal(undo.statusCode, 200, undo.body);
-        const message = await chats.getMessage(nod);
-        assert.equal(message?.activeSwipeIndex, 0);
-        assert.equal(message?.content, "She nods.");
-        assert.deepEqual(
-          (await swipes(nod)).map((swipe) => swipe.content),
-          ["She nods.", "She nods slowly."],
-        );
+        assert.deepEqual(response.json(), { batchId: null, rewritten: [], unchanged: [4], missing: [5], cutOff: [] });
+        assert.deepEqual((await state(ids[3]!)).swipes, ["Thanks, Mira!"]);
+        assert.deepEqual((await state(ids[4]!)).swipes, ["She nods."]);
       },
     },
     {
       name: "a refused request calls no model and changes nothing",
       async run() {
-        const other = await chats.create({
-          name: "Other",
-          mode: "roleplay",
-          characterIds: [],
-          connectionId: connection.id,
-        });
-        const talk = await chats.create({
-          name: "Talk",
-          mode: "conversation",
-          characterIds: [],
-          connectionId: connection.id,
-        });
-        assert(other && talk);
-        const talkMessage = await chats.createMessage({ chatId: talk.id, role: "assistant", content: "Hi!" });
-        assert(talkMessage);
-        const before = prompts.length;
-        const refusals: Array<[string, string, unknown, number]> = [
-          [chat.id, nod, "   ", 400],
-          [chat.id, nod, undefined, 400],
-          [chat.id, note, "Shorter", 400],
-          [other.id, nod, "Shorter", 404],
-          [chat.id, "missing-message", "Shorter", 404],
-          [talk.id, talkMessage.id, "Shorter", 400],
+        const { chatId } = await gateChat();
+        const talk = await buildChat([["assistant", "Hi!"]], "conversation");
+        const long = await buildChat(
+          Array.from({ length: 52 }, (_, index): [string, string] => [
+            index % 2 ? "assistant" : "user",
+            `Line ${index + 1}.`,
+          ]),
+        );
+        const before = requests.length;
+        const refusals: Array<[string, Record<string, unknown>, number, Record<string, unknown>?]> = [
+          [chatId, { instruction: "   ", target: { kind: "auto" } }, 400],
+          [chatId, { instruction: "Shorter" }, 400],
+          [chatId, { instruction: "Shorter", target: { kind: "last", count: 0 } }, 400],
+          [
+            chatId,
+            { instruction: "Shorter", target: { kind: "range", start: 4, end: 9 } },
+            400,
+            { outOfRange: 9, total: 6 },
+          ],
+          [chatId, { instruction: "Shorter", target: { kind: "range", start: 6, end: 6 } }, 400, { empty: true }],
+          [long.chatId, { instruction: "Shorter", target: { kind: "range", start: 1, end: 52 } }, 400, { max: 50 }],
+          [talk.chatId, { instruction: "Shorter", target: { kind: "auto" } }, 400],
+          ["missing-chat", { instruction: "Shorter", target: { kind: "auto" } }, 404],
         ];
-        for (const [chatId, messageId, instruction, status] of refusals) {
-          const response = await post(`/api/chats/${chatId}/messages/${messageId}/rewrite`, { instruction });
-          assert.equal(
-            response.statusCode,
-            status,
-            `${messageId} with ${JSON.stringify(instruction)}: ${response.body}`,
-          );
+        for (const [id, payload, status, expected] of refusals) {
+          const response = await post(`/api/chats/${id}/rewrite`, payload);
+          assert.equal(response.statusCode, status, `${JSON.stringify(payload)}: ${response.body}`);
+          for (const [key, value] of Object.entries(expected ?? {})) assert.equal(response.json()[key], value, key);
         }
-        const plan = await post(`/api/chats/${talk.id}/rewrite/plan`, { instruction: "Shorter" });
-        assert.equal(plan.statusCode, 400, plan.body);
-        assert.equal(prompts.length, before, "no refused request reached the model");
-        assert.equal((await swipes(note)).length, 1);
+        assert.equal(requests.length, before, "no refused request reached the model");
       },
     },
     {
-      name: "an empty answer adds no swipe",
+      name: "undo takes the whole latest batch back, and then there is nothing left to undo",
       async run() {
-        const count = (await swipes(nod)).length;
-        const response = await rewrite(nod, { instruction: "Shorter" }, "  \n ");
-        assert.equal(response.statusCode, 502, response.body);
-        assert.equal((await swipes(nod)).length, count);
-        assert.equal((await chats.getMessage(nod))?.content, "She nods.");
+        const { chatId, ids } = await gateChat();
+        const response = await rewrite(
+          chatId,
+          { kind: "last", count: 2 },
+          blocks([4, "Go around."], [5, "She glares."]),
+        );
+        assert.equal(response.statusCode, 200, response.body);
+        const undo = await undoIn(chatId);
+        assert.equal(undo.statusCode, 200, undo.body);
+        assert.equal(undo.json().undone, 2);
+        assert.deepEqual(await state(ids[3]!), { shown: 0, text: "Thanks, Mira!", swipes: ["Thanks, Mira!"] });
+        assert.deepEqual(await state(ids[4]!), { shown: 0, text: "She nods.", swipes: ["She nods."] });
+        assert.equal((await undoIn(chatId)).statusCode, 404);
+      },
+    },
+    {
+      name: "undo shows the swipe that was showing before the rewrite",
+      async run() {
+        const { chatId, messageId } = await newChat();
+        await chats.addSwipe(messageId, "Mira nods you through.", false);
+        await chats.setActiveSwipe(messageId, 0);
+        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
+        assert.equal((await chats.getMessage(messageId))?.activeSwipeIndex, 2);
+        const undo = await undoIn(chatId, batch);
+        assert.equal(undo.json().undone, 1, undo.body);
+        assert.deepEqual(await state(messageId), {
+          shown: 0,
+          text: "Mira waves you through.",
+          swipes: ["Mira waves you through.", "Mira nods you through."],
+        });
       },
     },
     {
@@ -464,14 +499,16 @@ try {
         await chats.setActiveSwipe(messageId, 0);
         const second = await chats.createMessage({ chatId, role: "user", content: "Let us in." });
         assert(second);
-        const batch = await rewriteIn(chatId, messageId, "Mira blocks the gate.");
-        await rewriteIn(chatId, second.id, "Let us in, now.", batch);
-        const results = await Promise.all([undoIn(chatId, batch), undoIn(chatId, batch)]);
-        const undone = results.reduce(
-          (sum, response) => sum + (response.statusCode === 200 ? response.json().undone : 0),
-          0,
+        const response = await rewrite(
+          chatId,
+          { kind: "range", start: 2, end: 3 },
+          blocks([2, "Mira blocks the gate."], [3, "Let us in, now."]),
         );
-        assert.equal(undone, 2, results.map((response) => response.body).join(" | "));
+        assert.equal(response.json().rewritten.length, 2, response.body);
+        const batch = response.json().batchId;
+        const results = await Promise.all([undoIn(chatId, batch), undoIn(chatId, batch)]);
+        const undone = results.reduce((sum, result) => sum + (result.statusCode === 200 ? result.json().undone : 0), 0);
+        assert.equal(undone, 2, results.map((result) => result.body).join(" | "));
         assert.deepEqual(await state(messageId), {
           shown: 0,
           text: "Mira waves you through.",

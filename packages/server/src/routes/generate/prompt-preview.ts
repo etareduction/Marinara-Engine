@@ -8,11 +8,16 @@ type PromptPreviewBody = {
 };
 
 /**
- * Call POST /api/generate/dryRun from inside another route, as the same visitor. The outer route has already passed
+ * Call POST /api/generate/dryRun (or its abort) from inside another route, as the same visitor. The outer route has already passed
  * CSRF and access checks; the hop keeps the visitor's own session headers and drops the ones that describe a proxied
  * remote request.
  */
-export async function forwardDryRun(app: FastifyInstance, request: FastifyRequest, payload: Record<string, unknown>) {
+export async function forwardDryRun(
+  app: FastifyInstance,
+  request: FastifyRequest,
+  payload: Record<string, unknown>,
+  url: "/api/generate/dryRun" | "/api/generate/dryRun/abort" = "/api/generate/dryRun",
+) {
   const headers: Record<string, string | string[] | undefined> = {
     ...request.headers,
     "content-type": "application/json",
@@ -28,7 +33,7 @@ export async function forwardDryRun(app: FastifyInstance, request: FastifyReques
   delete headers["sec-fetch-site"];
   return app.inject({
     method: "POST",
-    url: "/api/generate/dryRun",
+    url,
     // The outer route already authorized this read. A synthetic remote socket cannot reproduce Tailscale's local interface.
     remoteAddress: "127.0.0.1",
     headers,

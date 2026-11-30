@@ -140,12 +140,12 @@ With `template=`, the text you type tells the prompt writer what to show, up to 
 ```
 
 1. Type `/rewrite`, an optional number or range, and your instruction.
-2. Send it. Without a number, a notice shows "Choosing the messages to rewrite…" while the model picks.
-3. A notice shows "Rewriting message 1 of 4…" and counts up as each message is done. To stop early, click **Stop** in the notice. The message being rewritten finishes first.
+2. Send it. A notice shows "Rewriting…" while the model works.
+3. To cancel, click **Stop** in the notice. Nothing is changed.
 
-Marinara rewrites one message at a time, oldest first, so each one follows the messages rewritten before it. Each rewrite uses the prompt a normal reply at that point of the chat would get: your preset, the character cards, your persona, lorebooks, the chat summary and trackers, with the chat up to that message. It rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages per command.
+A rewrite is one request to the chat's model. It gets the prompt a normal reply would get just before the first message being rewritten: your preset, the character cards, your persona, lorebooks, the chat summary and trackers. The messages to rewrite follow it, and the model rewrites them all in one answer, so each rewritten message fits the others. With only an instruction, the same request decides which of the last 30 messages need to change. A range also shows the model the next few messages, so the end of the range still fits what follows.
 
-Each message is a separate request with the chat's full prompt, so rewriting 10 messages costs about as much as 10 replies. Picking the messages costs one more request.
+`/rewrite` rewrites your own messages as well as the AI's, skips system messages, and takes up to 50 messages at a time. If the model leaves a message out, or its answer runs out of room before the end, those messages stay as they were and a notice gives their numbers. Rewrite them with a range.
 
 ### Undo a rewrite
 

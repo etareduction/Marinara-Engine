@@ -1,12 +1,11 @@
-// Slash commands: which quick posts run as commands, the arguments of a targeted hide and of /rewrite, the messages
-// /rewrite covers, and the completions offered, including commands that need a capability package.
+// Slash commands: which quick posts run as commands, the arguments of a targeted hide and of /rewrite, and the
+// completions offered, including commands that need a capability package.
 import assert from "node:assert/strict";
 import {
   getSlashCompletions,
   matchSlashCommand,
   parseRewriteArguments,
   parseTargetedHideArguments,
-  selectRewriteMessageIds,
   shouldExecuteQuickPostAsCommand,
 } from "../../../packages/client/src/lib/slash-commands.js";
 
@@ -119,18 +118,5 @@ assert.deepEqual(parseRewriteArguments("undo the fight"), {
 for (const usage of ["", "  ", "10", "3-8", "0 colder", "0-4 colder"]) {
   assert.equal(parseRewriteArguments(usage), null, `"${usage}" is a usage error`);
 }
-const rewriteChat = [
-  { id: "m1", role: "user" },
-  { id: "m2", role: "assistant" },
-  { id: "m3", role: "system" },
-  { id: "m4", role: "narrator" },
-  { id: "m5", role: "user" },
-];
-assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "last", count: 3 }), { ids: ["m2", "m4", "m5"] });
-assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "last", count: 99 }), {
-  ids: ["m1", "m2", "m4", "m5"],
-});
-assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "range", start: 2, end: 4 }), { ids: ["m2", "m4"] });
-assert.deepEqual(selectRewriteMessageIds(rewriteChat, { kind: "range", start: 4, end: 6 }), { outOfRange: 6 });
 assert.equal(matchSlashCommand("/rewrite 5 shorter", { mode: "roleplay" })?.command.name, "rewrite");
 assert.equal(matchSlashCommand("/rewrite 5 shorter", { mode: "conversation" }), null, "/rewrite is Roleplay only");

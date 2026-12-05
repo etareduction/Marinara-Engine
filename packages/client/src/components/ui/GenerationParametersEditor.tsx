@@ -234,8 +234,8 @@ export function getEditableGenerationParameters(
   const parsed = parseEditableGenerationParameters(overrides) ?? {};
   return {
     ...defaults,
-    // Codex keeps its own thinking level until one is picked, so its parameters start at Default.
-    ...(provider === "openai_chatgpt" ? { reasoningEffort: null } : {}),
+    // Codex and the Grok CLI keep their own thinking level until one is picked, so their parameters start at Default.
+    ...(provider === "openai_chatgpt" || provider === "grok_subscription" ? { reasoningEffort: null } : {}),
     ...parsed,
     enabledParameters: mergeEnabledParameters(defaults.enabledParameters, parsed.enabledParameters),
   };

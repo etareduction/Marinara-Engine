@@ -217,7 +217,7 @@ export function resolveGenerationParameters(args: GenerationParameterArgs): Reso
     runtime.enabledParameters?.reasoningEffort === false
       ? undefined
       : runtime.reasoningEffort === null && !resolvedEffort
-        ? isCodex
+        ? isCodex || providerLower === "grok_subscription"
           ? undefined
           : "none"
         : (resolvedEffort ?? undefined);

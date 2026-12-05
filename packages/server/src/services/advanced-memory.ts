@@ -5452,7 +5452,9 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       return `${sliceTextToTokenBudget(text, half)}${omission}${sliceTextToTokenBudget(text, half, true)}`;
     };
     const latestSize = historySize(ctx, live.slice(-1));
-    if (tokenSize(chatSummary) + latestSize > budget) {
+    // Earlier open-scene messages that don't fit become an excerpt of at least 64 tokens, which needs room too.
+    const excerptFloor = live.length > 1 && historySize(ctx, live) + tokenSize(chatSummary) > budget ? 64 : 0;
+    if (tokenSize(chatSummary) + latestSize + excerptFloor > budget) {
       const remaining = budget - latestSize - 64;
       if (remaining < 64) throw new Error("The latest message cannot fit; increase the Advanced Memory context limit");
       chatSummary = fitText(chatSummary, remaining);
@@ -5461,7 +5463,11 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     let currentSceneSummary: string | null = null;
     if (historySize(ctx, live) + tokenSize(chatSummary) > budget) {
       const summaryTokens = tokenSize(chatSummary);
-      const excerptBudget = Math.max(64, Math.min(1024, Math.floor((budget - summaryTokens) / 3)));
+      // A third of the room, but never so much that the latest message no longer fits beside it.
+      const excerptBudget = Math.min(
+        budget - summaryTokens - latestSize,
+        Math.max(64, Math.min(1024, Math.floor((budget - summaryTokens) / 3))),
+      );
       const liveBudget = budget - summaryTokens - excerptBudget;
       // Removing a prefix only reduces the estimate. Find the same first fitting
       // suffix without re-tokenizing almost the whole chat once per old message.

@@ -112,6 +112,23 @@ try {
     }
   });
 
+  await test("Anthropic caches the system prompt before text that changes every turn", async () => {
+    const provider = new AnthropicProvider(`${baseUrl}/anthropic`, "test");
+    const excerpt = "<current_scene_summary>The scene began at dusk.</current_scene_summary>";
+    // Both request paths build the system field the same way; the buffered one is checked here.
+    await provider.chatComplete(
+      [
+        { role: "system", content: `Stable system\n\n${excerpt}`, varyingSuffix: excerpt },
+        { role: "user", content: "Latest user" },
+      ],
+      { model: "claude-opus-5", stream: false, enableCaching: true },
+    );
+    assert.deepEqual(requests.at(-1)!.system, [
+      { type: "text", text: "Stable system\n\n", cache_control: { type: "ephemeral" } },
+      { type: "text", text: excerpt },
+    ]);
+  });
+
   await test("Anthropic keeps depth instructions at their history position on both request paths", async () => {
     const provider = new AnthropicProvider(`${baseUrl}/anthropic`, "test");
     for (const model of ["claude-opus-5", "claude-sonnet-4-20250514"]) {

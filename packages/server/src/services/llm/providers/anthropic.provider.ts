@@ -63,11 +63,17 @@ function anthropicSystemField(systemMessages: ChatMessage[], options: ChatOption
     marked ? message.cacheBreakpoint === true : options.enableCaching === true && index === systemMessages.length - 1;
   if (!systemMessages.some(caches)) return systemMessages.map((message) => message.content).join("\n\n");
   const cacheControl = buildAnthropicCacheControl(options);
-  return systemMessages.map((message, index) => ({
-    type: "text" as const,
-    text: message.content,
-    ...(caches(message, index) ? { cache_control: cacheControl } : {}),
-  }));
+  return systemMessages.flatMap((message, index) => {
+    if (!caches(message, index)) return [{ type: "text" as const, text: message.content }];
+    // Text that changes every turn goes after the breakpoint, so the rest is read from the cache on the next turn.
+    const suffix = message.varyingSuffix;
+    const stable = suffix && message.content.endsWith(suffix) ? message.content.slice(0, -suffix.length) : "";
+    if (!stable.trim()) return [{ type: "text" as const, text: message.content, cache_control: cacheControl }];
+    return [
+      { type: "text" as const, text: stable, cache_control: cacheControl },
+      { type: "text" as const, text: suffix! },
+    ];
+  });
 }
 
 /** Anthropic refuses more than four cache breakpoints: the last four stay, system blocks counting first. */

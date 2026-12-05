@@ -457,15 +457,30 @@ function openRouterCacheFamily(model: string): OpenRouterCacheFamily {
   return capabilityModelId(model).startsWith("qwen/") ? "qwen" : "automatic";
 }
 
-/** The content with `mark` added to its last text part, or undefined when it has no text to mark. */
-function contentWithCacheBreakpoint(content: unknown, mark: Record<string, unknown>): unknown[] | undefined {
+/**
+ * The content with `mark` added to its last text part, or undefined when it has no text to mark. A part that ends with
+ * one of `varyingSuffixes` (see `ChatMessage.varyingSuffix`) is split there and the mark goes before the suffix, so the
+ * next turn, whose suffix differs, still reads the rest from the cache.
+ */
+function contentWithCacheBreakpoint(
+  content: unknown,
+  mark: Record<string, unknown>,
+  varyingSuffixes: readonly string[] = [],
+): unknown[] | undefined {
   const parts = wireContentParts(content);
   for (let index = parts.length - 1; index >= 0; index--) {
     const part = parts[index];
     if (typeof part !== "object" || part === null) continue;
     const { type, text } = part as Record<string, unknown>;
     if (type === "text" && typeof text === "string" && text) {
-      return parts.map((item, itemIndex) => (itemIndex === index ? { ...part, ...mark } : item));
+      const suffix = varyingSuffixes.find((item) => text.endsWith(item) && text.slice(0, -item.length).trim());
+      const marked = suffix
+        ? [
+            { ...part, text: text.slice(0, -suffix.length), ...mark },
+            { type: "text", text: suffix },
+          ]
+        : [{ ...part, ...mark }];
+      return [...parts.slice(0, index), ...marked, ...parts.slice(index + 1)];
     }
   }
   return undefined;
@@ -482,12 +497,16 @@ function contentWithCacheBreakpoint(content: unknown, mark: Record<string, unkno
  * messages from the history's start: on the newest user text up to each of the two newest checkpoints at least
  * `cachingAtDepth` messages back. While the chat grows, the older one is the newer one of a recent turn. A fourth mark
  * on the newest user text caches the whole prompt for a swipe.
+ *
+ * Every family but Gemini, whose system mark caches the whole system prompt anyway, places a mark before any of
+ * `varyingSuffixes` that ends the marked text.
  */
 function withOpenRouterCacheBreakpoints(
   messages: ChatCompletionsWireMessage[],
   family: Exclude<OpenRouterCacheFamily, "automatic">,
   cacheControl: OpenRouterCacheControl,
   cachingAtDepth: number,
+  varyingSuffixes: readonly string[] = [],
 ): ChatCompletionsWireMessage[] {
   const result = [...messages];
   const firstTurn = result.findIndex((message) => message.role !== "system" && message.role !== "developer");
@@ -505,7 +524,7 @@ function withOpenRouterCacheBreakpoints(
     return result;
   }
   const mark = (index: number) => {
-    const content = contentWithCacheBreakpoint(result[index]!.content, breakpoint);
+    const content = contentWithCacheBreakpoint(result[index]!.content, breakpoint, varyingSuffixes);
     if (content) result[index] = { ...result[index]!, content };
     return !!content;
   };
@@ -2002,8 +2021,15 @@ export class OpenAIProvider extends BaseLLMProvider {
     );
   }
 
-  /** Marks what OpenRouter caches for the model's family (see `openRouterCacheFamily`) when the connection caches. */
-  private applyOpenRouterPromptCaching(body: Record<string, unknown>, options: ChatOptions): void {
+  /**
+   * Marks what OpenRouter caches for the model's family (see `openRouterCacheFamily`) when the connection caches.
+   * `messages` are the request's own messages, whose `varyingSuffix` keeps a mark before text that changes every turn.
+   */
+  private applyOpenRouterPromptCaching(
+    body: Record<string, unknown>,
+    options: ChatOptions,
+    messages: readonly ChatMessage[],
+  ): void {
     if (!this.isOpenRouterEndpoint() || !options.enableCaching) return;
     const family = openRouterCacheFamily(options.model);
     // Only Claude takes the 1-hour cache. Every mark of a request gets the same lifetime: Anthropic refuses a top-level
@@ -2022,6 +2048,9 @@ export class OpenAIProvider extends BaseLLMProvider {
         family,
         cacheControl,
         normalizeCachingAtDepth(options.cachingAtDepth),
+        messages.flatMap((message) =>
+          message.varyingSuffix && message.content.endsWith(message.varyingSuffix) ? [message.varyingSuffix] : [],
+        ),
       );
     }
     logger.debug("[OpenAI] Enabling OpenRouter prompt caching (%s) for model=%s", family, options.model);
@@ -2347,7 +2376,7 @@ export class OpenAIProvider extends BaseLLMProvider {
       this.applyChatCompletionsReasoning(body, options);
     }
 
-    this.applyOpenRouterPromptCaching(body, options);
+    this.applyOpenRouterPromptCaching(body, options, messages);
     this.applyServiceTier(body, options);
     this.applyCustomParameters(body, options);
     // Local chat templates may ignore reasoning_effort. Apply this after custom
@@ -2639,7 +2668,7 @@ export class OpenAIProvider extends BaseLLMProvider {
       this.applyChatCompletionsReasoning(body, options);
     }
 
-    this.applyOpenRouterPromptCaching(body, options);
+    this.applyOpenRouterPromptCaching(body, options, messages);
     this.applyServiceTier(body, options);
     this.applyCustomParameters(body, options);
     this.enforceLocalInferenceThinkingDisable(body, options, suppressModelParameters);

@@ -9388,6 +9388,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               ...(message.images?.length ? { images: message.images } : {}),
               ...(message.files?.length ? { files: message.files } : {}),
               ...(message.providerMetadata ? { providerMetadata: message.providerMetadata } : {}),
+              ...(message.varyingSuffix ? { varyingSuffix: message.varyingSuffix } : {}),
             }));
 
           // Agents get their own copy, with every whisper (#7430). The responder's whispers, notes and personal

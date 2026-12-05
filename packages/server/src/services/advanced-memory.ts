@@ -999,6 +999,46 @@ function isSceneCheckMessage(message: AdvancedMemoryMessage): boolean {
   return ["user", "assistant", "narrator"].includes(message.role) && object(message.extra).commandOnly !== true;
 }
 
+/**
+ * Scene starts without the one-message scenes a transition leaves behind. Each message is judged against the one
+ * just before it, so a user turn that moves the story ("We drive to the hotel") and the reply that plays the move
+ * out both read as cuts. The reply belongs to the scene that turn opened. A character's message caught between two
+ * cuts and followed by a user turn, such as a goodbye before the user moves on, closes the scene before it. A message
+ * stays a scene of its own only when the next scene opens on the same side: a user turn after a user turn, or a
+ * character's message after a character's. `fixed` starts, from earlier decisions, are never removed; the `found`
+ * starts that remain are returned in order.
+ * ponytail: a cutaway to characters elsewhere that a user turn follows joins the scene before it; telling it from a
+ * goodbye needs another model question.
+ */
+export function joinTransitionTurns(
+  messages: readonly AdvancedMemoryMessage[],
+  found: Iterable<number>,
+  fixed: Iterable<number> = [],
+): number[] {
+  const kept = new Set(fixed);
+  const own = new Set([...found].filter((start) => !kept.has(start)));
+  const starts = [...new Set([...kept, ...own])].sort((a, b) => a - b);
+  const story = (from: number) => {
+    for (let index = from; index < messages.length; index++) if (isSceneCheckMessage(messages[index]!)) return index;
+    return messages.length;
+  };
+  for (let index = 0; index < starts.length - 1; index++) {
+    const next = starts[index + 1]!;
+    const only = story(starts[index]!);
+    const after = story(next);
+    if (only >= next || story(only + 1) < next || after === messages.length) continue;
+    const user = messages[only]!.role === "user";
+    // The chat's first message opens no transition: a reply that cuts away from it starts the next scene.
+    if (user === (messages[after]!.role === "user") || (user && starts[index] === 0)) continue;
+    // The user's turn keeps the reply it opened; a character's closing line rejoins the scene before it.
+    const drop = user ? index + 1 : index;
+    if (!own.delete(starts[drop]!)) continue;
+    starts.splice(drop, 1);
+    index--;
+  }
+  return starts.filter((start) => own.has(start));
+}
+
 function speakerName(ctx: Context, message: AdvancedMemoryMessage): string {
   const persona = object(object(message.extra).personaSnapshot);
   return message.role === "user"
@@ -3108,6 +3148,8 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     initial: boolean,
     /** A re-scanned range ends here. Nothing is saved per batch: preparation rebuilds every scene afterwards. */
     toIndex?: number,
+    /** Scene starts outside the scanned messages, which this scan keeps. */
+    kept: ReadonlySet<number> = new Set([0]),
   ): Promise<number[]> {
     if (ctx.messages.length <= 1) return [];
     let decisionBackend = await memoryDecisionBackend(ctx, options);
@@ -3250,6 +3292,10 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         const match = batch.find(({ message }) => message.id === id);
         if (match && match.index > 0 && match.index >= fromIndex) boundaries.add(match.index);
       }
+      // A transition turn and the reply that plays it out each read as a cut; keep one scene for both.
+      const joined = joinTransitionTurns(ctx.messages, boundaries, kept);
+      boundaries.clear();
+      for (const start of joined) boundaries.add(start);
       // A re-scan saves nothing per batch: its preparation run rebuilds every scene.
       if (toIndex === undefined) {
         // Commit classification independently of summarization so cancellation never repeats completed paid batches.
@@ -3411,7 +3457,8 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     if (needsClassification) {
       const last = range ? range.end : ctx.messages.length - 1;
       for (const start of starts) if (start > from && start <= last) starts.delete(start);
-      for (const start of await classify(ctx, from, options, processedIndex < 0, range?.end)) starts.add(start);
+      for (const start of await classify(ctx, from, options, processedIndex < 0, range?.end, new Set(starts)))
+        starts.add(start);
     }
     const ordered = [...starts].filter((index) => index <= ctx.messages.length).sort((a, b) => a - b);
     const scenes: Scene[] = repair
@@ -4123,7 +4170,8 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       if (record.status === "closed" && sceneEnd >= 0 && (sceneEnd < windowStart || !sent.has(record.endMessageId)))
         starts.add(sceneEnd + 1);
     }
-    for (const choice of choices) starts.add(Number(object(choice).messageNumber));
+    const chosen = choices.map((choice) => Number(object(choice).messageNumber));
+    for (const start of joinTransitionTurns(ctx.messages, chosen, starts)) starts.add(start);
     const ordered = [...starts].filter((start) => start >= 0).sort((left, right) => left - right);
     const scenes = ordered
       .filter((start) => start < ctx.messages.length)

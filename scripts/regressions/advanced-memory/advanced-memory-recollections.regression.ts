@@ -574,7 +574,9 @@ try {
     model: "fixture",
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     apiKey: "fixture",
-    maxContext: 14_000,
+    // Small enough that the scene splits into parts, large enough that both cards still fit beside the instructions
+    // (about 14,200–15,000 with the current prompt). A longer prompt can push it out of that band.
+    maxContext: 14_600,
     embeddingModel: "fixture",
   });
   const long = await chats.create({

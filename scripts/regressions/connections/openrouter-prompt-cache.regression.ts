@@ -5,6 +5,11 @@ import { test } from "node:test";
 import { OpenAIProvider } from "../../../packages/server/src/services/llm/providers/openai.provider.js";
 import type { ChatMessage, ChatOptions } from "../../../packages/server/src/services/llm/base-provider.js";
 import { openCodeSessionHook } from "../../../packages/server/src/utils/opencode-session.js";
+import { postProcessMessages } from "../../../packages/server/src/routes/generate/generate-route-utils.js";
+import {
+  createAdvancedMemoryPlacement,
+  resolveAdvancedMemoryPrompt,
+} from "../../../packages/server/src/services/prompt/advanced-memory-prompt.js";
 
 // What OpenRouter's prompt-caching guide asks of each model family, as the request bodies Marinara sends:
 // https://openrouter.ai/docs/guides/best-practices/prompt-caching
@@ -105,6 +110,53 @@ try {
     );
     assert.deepEqual(body.messages[0].content, [text("Rules", fiveMinutes)]);
     assert.deepEqual(body.messages[1].content, [text("Hello", fiveMinutes)]);
+  });
+
+  await test("Claude: Advanced Memory's scene excerpt stays after the system prompt's mark", async () => {
+    // Advanced Memory adds the current scene's excerpt to the end of the system prompt when the preset has no slot for
+    // it, and the excerpt changes every turn. With the mark after it, every reply wrote the whole prompt to the cache.
+    const placements = [
+      createAdvancedMemoryPlacement("chat_summary", "xml"),
+      createAdvancedMemoryPlacement("current_scene_summary", "xml"),
+    ];
+    const turn = async (excerpt: string, latest: string) => {
+      const prompt = resolveAdvancedMemoryPrompt(
+        [
+          { role: "system" as const, content: "Stable rules", contextKind: "prompt" as const },
+          { role: "user" as const, content: "u1", contextKind: "history" as const },
+          { role: "assistant" as const, content: latest, contextKind: "history" as const },
+        ],
+        placements,
+        { chatSummary: "Earlier evenings", currentSceneSummary: excerpt },
+      );
+      const messages = postProcessMessages(
+        prompt.map(({ role, content, contextKind, varyingSuffix }) => ({ role, content, contextKind, varyingSuffix })),
+      );
+      assert.equal(messages[0]!.role, "system");
+      const parts = (await send(messages, { model: "anthropic/claude-opus-5.5", enableCaching: true })).messages[0]
+        .content;
+      assert.equal(parts.map((part: { text: string }) => part.text).join(""), messages[0]!.content, "same text");
+      return parts;
+    };
+    const first = await turn("The scene began at dusk.", "a1");
+    const second = await turn("The scene began at dusk. Then it rained.", "a2");
+    assert.equal(first.length, 2, "the system prompt is sent as the part that stays and the excerpt");
+    assert.deepEqual(first[0].cache_control, fiveMinutes);
+    assert.match(first[0].text, /Earlier evenings/u, "the Chat Summary stays inside the cached part");
+    assert.doesNotMatch(first[0].text, /dusk/u);
+    assert.equal(first[1].cache_control, undefined);
+    assert.match(first[1].text, /The scene began at dusk\./u);
+    assert.deepEqual(second[0], first[0], "the next turn's cached part is the same, so it is read from the cache");
+    assert.match(second[1].text, /Then it rained/u);
+    // A suffix the text no longer ends with marks the whole text, as before.
+    const changed = await send(
+      [
+        { role: "system", content: "Stable rules\n\nExcerpt, then more", varyingSuffix: "Excerpt" },
+        { role: "user", content: "u1" },
+      ],
+      { model: "anthropic/claude-opus-5.5", enableCaching: true },
+    );
+    assert.deepEqual(changed.messages[0].content, [text("Stable rules\n\nExcerpt, then more", fiveMinutes)]);
   });
 
   await test("Gemini: exactly one mark, inside one first system message, and no top-level field", async () => {

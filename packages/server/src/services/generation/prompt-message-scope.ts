@@ -15,6 +15,8 @@ export type GenerationPromptMessage = {
   images?: string[];
   files?: Array<{ type: string; data: string; filename?: string }>;
   providerMetadata?: Record<string, unknown>;
+  /** The end of `content` that changes every turn (see `ChatMessage.varyingSuffix`). */
+  varyingSuffix?: string;
 };
 
 type CharacterPromptScopeInfo = {

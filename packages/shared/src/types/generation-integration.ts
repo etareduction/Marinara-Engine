@@ -37,6 +37,11 @@ export interface ChatMessage {
    * here whether or not `enableCaching` is on, keeping the last four, and then adds none of its own.
    */
   cacheBreakpoint?: boolean;
+  /**
+   * Internal: the end of `content` that changes from one turn to the next, such as Advanced Memory's excerpt of the
+   * current scene. A cache breakpoint on this message goes right before it, so the rest stays readable from the cache.
+   */
+  varyingSuffix?: string;
 }
 
 export interface ChatMediaAttachment {

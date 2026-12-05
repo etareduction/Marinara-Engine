@@ -190,10 +190,14 @@ export function resolveAdvancedMemoryPrompt<T extends { content: string }>(
     }
     if (rendered && !emitted) {
       // Character scoping may remove an authored group; its memory still needs one safe placement.
+      const fallback = wrapContent(content, MEMORY_COMPONENTS[placement.markerType].name, placement.format);
       fallbackMessages.push({
         role: "system",
         contextKind: "prompt",
-        content: wrapContent(content, MEMORY_COMPONENTS[placement.markerType].name, placement.format),
+        content: fallback,
+        // The scene excerpt and recall change every turn, and these messages join the end of the system prompt:
+        // marked, a cache breakpoint goes before them, and the system prompt above them stays cached.
+        ...(placement.markerType === "chat_summary" ? {} : { varyingSuffix: fallback }),
       } as unknown as T);
     }
   }

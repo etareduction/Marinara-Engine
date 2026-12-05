@@ -683,8 +683,19 @@ function clonePromptRoleMessage<T extends PromptRoleMessage>(message: T): T {
   };
 }
 
+/** A message's `varyingSuffix`, while its content still ends with it. */
+function varyingSuffixOf(message: PromptRoleMessage): string | undefined {
+  const suffix = message.varyingSuffix;
+  return suffix && message.content.endsWith(suffix) ? suffix : undefined;
+}
+
 function appendPromptMessageContent(target: PromptRoleMessage, source: PromptRoleMessage) {
+  // Once part of a message changes every turn, so does everything after it.
+  const targetSuffix = varyingSuffixOf(target);
+  const varyingSuffix = targetSuffix ? `${targetSuffix}\n\n${source.content}` : varyingSuffixOf(source);
   target.content = `${target.content}\n\n${source.content}`;
+  if (varyingSuffix) target.varyingSuffix = varyingSuffix;
+  else delete target.varyingSuffix;
   if (target.contextKind !== source.contextKind) {
     delete target.contextKind;
   }

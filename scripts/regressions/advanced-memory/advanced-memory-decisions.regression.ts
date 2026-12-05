@@ -428,6 +428,8 @@ try {
   };
   await memory.updateSettings(chat.id, { sceneCheckInterval: 2 });
   await chats.createMessagesBatch(chat.id, [
+    // A reply right after the user's cut would join that turn's scene, so this one comes a message later.
+    { role: "assistant", characterId: "reader", content: "I remember." },
     { role: "assistant", characterId: "reader", content: "UNSURE_CUT Maybe somewhere else." },
     { role: "user", content: "They keep walking." },
   ]);
@@ -708,6 +710,87 @@ try {
     "the scene ends on the message the last check ended on",
   );
   assert(helperScenes.some((record) => record.status === "open" && record.startMessageId === helperSource[2]!.id));
+
+  // A user turn that skips time or moves the story and the reply that plays it out are both cuts from the message
+  // before them. The turn opens the next scene with its reply, a goodbye just before it closes the scene before,
+  // and only a message between two of the same side's messages stays a scene of its own.
+  const turnDecision = await connections.create({
+    name: "Scene decisions",
+    provider: "decision",
+    decisionSource: "custom",
+    baseUrl: base,
+    model: "memory-decisions",
+    apiKey: "",
+    maxStateTokens: 30000,
+    decisionTimeoutMs: 30000,
+  });
+  const turns = await chats.create({
+    name: "Transition turns",
+    mode: "roleplay",
+    characterIds: ["reader", "other"],
+    connectionId: helper.id,
+  });
+  assert(turns);
+  await chats.patchMetadata(turns.id, { groupChatMode: "individual", summaryMaxTokens: 512 });
+  await memory.updateSettings(turns.id, {
+    enabled: true,
+    decisionEnabled: true,
+    decisionConnectionId: turnDecision.id,
+    knowledgeStarts: { reader: null, other: null },
+    knowledgeConfirmed: true,
+    sceneCheckInterval: 3,
+  });
+  await chats.createMessagesBatch(turns.id, [
+    { role: "user", content: "We sit in the kitchen." },
+    { role: "assistant", characterId: "reader", content: "Coffee steams between us." },
+    { role: "user", content: "SCENE_CHANGE Let's skip to the moment when the delivery arrives." },
+    { role: "assistant", characterId: "reader", content: "SCENE_CHANGE The doorbell rings and the courier waits." },
+    { role: "user", content: "I sign for the box." },
+    { role: "assistant", characterId: "reader", content: "SCENE_CHANGE She waves goodbye; the door clicks shut." },
+    { role: "user", content: "SCENE_CHANGE Tomorrow is a saturday. I wake up with her." },
+    { role: "assistant", characterId: "reader", content: "SCENE_CHANGE Morning light fills the bedroom." },
+    { role: "user", content: "We get up." },
+    { role: "assistant", characterId: "other", content: "SCENE_CHANGE Across town, the courier counts his tips." },
+    { role: "assistant", characterId: "reader", content: "SCENE_CHANGE Back home, she hums over the stove." },
+    { role: "user", content: "I listen from the doorway." },
+  ]);
+  const sceneRanges = async () =>
+    [
+      ...new Set(
+        (await memory.status(turns.id)).records
+          .filter((record) => record.kind === "scene")
+          .map((record) => `${record.startIndex}-${record.endIndex}`),
+      ),
+    ].sort((left, right) => parseInt(left) - parseInt(right));
+  const turnLayout = ["1-2", "3-6", "7-9", "10-10", "11-12"];
+  await memory.initialize(turns.id);
+  assert.deepEqual(await sceneRanges(), turnLayout, "transition turns open their scene with the reply");
+  const transitionSummary = requests.findLast(
+    (request) => request.kind === "summary" && request.body.messages[1].content.includes("delivery arrives"),
+  );
+  assert.match(transitionSummary!.body.messages[1].content, /doorbell rings/, "the turn is summarized with its reply");
+
+  await chats.createMessagesBatch(turns.id, [
+    { role: "user", content: "SCENE_CHANGE We drive to the hotel." },
+    { role: "assistant", characterId: "reader", content: "SCENE_CHANGE The hotel lobby is quiet." },
+    { role: "user", content: "We check in." },
+  ]);
+  await memory.checkScenesAfterGeneration(turns.id);
+  assert.deepEqual(
+    await sceneRanges(),
+    ["1-2", "3-6", "7-9", "10-10", "11-12", "13-15"],
+    "a scene check keeps the reply with the turn that moved the story",
+  );
+
+  // The Helper's own scene starts get the same treatment when it re-scans without a Decision model.
+  await memory.updateSettings(turns.id, { decisionEnabled: false });
+  const beforeHelperScan = requests.length;
+  await memory.initialize(turns.id, { range: { start: 0, end: 14 } });
+  assert(
+    requests.slice(beforeHelperScan).some((request) => request.kind === "classify"),
+    "the Helper re-scans",
+  );
+  assert.deepEqual(await sceneRanges(), [...turnLayout, "13-15"], "the Helper's starts are joined too");
 
   console.log("Advanced Memory Decision routing, visibility, fallback, boundaries, reuse and bounded requests passed.");
 } finally {

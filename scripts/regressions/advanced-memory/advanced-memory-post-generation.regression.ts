@@ -826,6 +826,8 @@ try {
     retrieveMinMessages: 0,
     retrieveMaxMessages: 0,
   });
+  // Two turns before the reply's cut, since a lone user turn keeps the reply that follows it.
+  await chats.createMessage({ chatId: batchChat.id, role: "user", content: "The compass sits on the desk." });
   await chats.createMessage({
     chatId: batchChat.id,
     role: "user",

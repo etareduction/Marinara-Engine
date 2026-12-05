@@ -300,11 +300,15 @@ export function rejectsFinalAssistantMessage(provider: string, model: string): b
 /**
  * Codex (ChatGPT login) follows the reasoning effort only once the connection or the chat picks a level (Default is
  * not one). Until then it sends none, so Codex chats keep the model's own level and plan usage instead of the preset's,
- * the built-in Maximum or the one scenes force.
+ * the built-in Maximum or the one scenes force. The Grok CLI does the same, so its Grok models keep the CLI's High.
  */
 export function keepsCodexDefaultEffort(
   provider: string | null | undefined,
   ...layers: Array<{ reasoningEffort?: unknown } | null | undefined>
 ): boolean {
-  return provider?.toLowerCase() === "openai_chatgpt" && layers.every((layer) => layer?.reasoningEffort == null);
+  const lower = provider?.toLowerCase();
+  return (
+    (lower === "openai_chatgpt" || lower === "grok_subscription") &&
+    layers.every((layer) => layer?.reasoningEffort == null)
+  );
 }

@@ -1609,31 +1609,50 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     options: AdvancedMemoryOperationOptions,
     structuredMemory?: string | null,
   ) {
-    const selected = record.messageIds
-      .map((id) => ctx.messages.find((message) => message.id === id))
-      .filter((message): message is AdvancedMemoryMessage => !!message);
-    const fresh = await validateSnapshot(ctx, selected, options);
+    await putAll(ctx, [record], options, structuredMemory);
+  }
+
+  /**
+   * Saves records in order, as `put` does each, against one check of their sources. Saved back to back with no wait
+   * between them, they reach disk in one write of the chat's memory table: a scene's excerpts cost one rewrite of
+   * that table, which holds every vector of the chat, instead of two each.
+   */
+  async function putAll(
+    ctx: Context,
+    batch: readonly StoredRecord[],
+    options: AdvancedMemoryOperationOptions,
+    structuredMemory?: string | null,
+  ) {
+    if (!batch.length) return;
+    const ids = new Set(batch.flatMap((record) => record.messageIds));
+    const fresh = await validateSnapshot(
+      ctx,
+      ctx.messages.filter((message) => ids.has(message.id)),
+      options,
+    );
     const end = fresh.messages.findIndex((message) => message.id === ctx.messages.at(-1)?.id);
     const asOf = { ...fresh, messages: fresh.messages.slice(0, end + 1) };
-    if (!recordValid(asOf, record) || !dependenciesValid(record, await operationRecords(ctx), asOf))
-      throw new Error("Memory sources or summary corrections changed during preparation; retry");
-    const row = { ...recordRow(record), ...(structuredMemory !== undefined ? { structuredMemory } : {}) };
-    const existingRow = (
-      await db.select().from(advancedMemoryRecords).where(eq(advancedMemoryRecords.id, record.id))
-    )[0];
-    const existing = existingRow ? readStored(existingRow) : null;
-    if (existing?.manualOverride && !record.manualOverride) throw correctionReviewError(ctx, existing);
-    if (existing)
-      await db
-        .update(advancedMemoryRecords)
-        .set({ ...row, enabled: existing.enabled ? 1 : 0 })
-        .where(eq(advancedMemoryRecords.id, record.id));
-    else await db.insert(advancedMemoryRecords).values(row);
-    const cached = await operationRecords(ctx);
-    const index = cached.findIndex((item) => item.id === record.id);
-    const stored = { ...record, enabled: existing?.enabled ?? record.enabled };
-    if (index < 0) cached.push(stored);
-    else cached[index] = stored;
+    for (const record of batch) {
+      if (!recordValid(asOf, record) || !dependenciesValid(record, await operationRecords(ctx), asOf))
+        throw new Error("Memory sources or summary corrections changed during preparation; retry");
+      const row = { ...recordRow(record), ...(structuredMemory !== undefined ? { structuredMemory } : {}) };
+      const existingRow = (
+        await db.select().from(advancedMemoryRecords).where(eq(advancedMemoryRecords.id, record.id))
+      )[0];
+      const existing = existingRow ? readStored(existingRow) : null;
+      if (existing?.manualOverride && !record.manualOverride) throw correctionReviewError(ctx, existing);
+      if (existing)
+        await db
+          .update(advancedMemoryRecords)
+          .set({ ...row, enabled: existing.enabled ? 1 : 0 })
+          .where(eq(advancedMemoryRecords.id, record.id));
+      else await db.insert(advancedMemoryRecords).values(row);
+      const cached = await operationRecords(ctx);
+      const index = cached.findIndex((item) => item.id === record.id);
+      const stored = { ...record, enabled: existing?.enabled ?? record.enabled };
+      if (index < 0) cached.push(stored);
+      else cached[index] = stored;
+    }
   }
 
   async function progress(ctx: Context, patch: Partial<AdvancedMemoryJob>, options: AdvancedMemoryOperationOptions) {
@@ -3074,6 +3093,53 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     }
   }
 
+  /**
+   * `embedRecord` for many records in one embedding request (split where the embedder caps a request), without
+   * saving: each record that gets a vector holds it, and those records are returned for the caller to save together.
+   * One text the embedder rejects fails the whole request, so then each is asked for alone, as `embedRecord` would.
+   */
+  async function embedRecords(
+    batch: readonly StoredRecord[],
+    embeddingOptions: MemoryRecallEmbeddingOptions,
+    options: AdvancedMemoryOperationOptions,
+  ): Promise<StoredRecord[]> {
+    const space = embeddingOptions.embeddingSource?.spaceId ?? "local-default";
+    const pending = batch.filter(
+      (record) => record.content && record.enabled && !(record.embedding?.length && record.embeddingSpaceId === space),
+    );
+    const request = (records: readonly StoredRecord[]) =>
+      embedMemoryRecallTexts(records.map(embeddingText), {
+        ...embeddingOptions,
+        signal: options.signal,
+        inputType: "document",
+      });
+    const embedded: StoredRecord[] = [];
+    const keep = (record: StoredRecord, vector: number[] | undefined) => {
+      if (!vector?.length) return;
+      record.embedding = vector;
+      record.embeddingSpaceId = space;
+      embedded.push(record);
+    };
+    if (pending.length > 1)
+      try {
+        const vectors = await request(pending);
+        if (vectors.length === pending.length) {
+          pending.forEach((record, index) => keep(record, vectors[index]));
+          return embedded;
+        }
+      } catch {
+        abortIfNeeded(options.signal);
+      }
+    for (const record of pending)
+      try {
+        keep(record, (await request([record]))[0]);
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        logger.warn(error, "[advanced-memory] Embedding unavailable; retaining bounded textual memory");
+      }
+    return embedded;
+  }
+
   function trackerCharacters(row: Record<string, unknown>): Record<string, unknown>[] {
     let value = row.presentCharacters;
     if (typeof value === "string") {
@@ -3784,6 +3850,11 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
           if (summarized || !ctx.settings.decisionEnabled) await embedRecord(ctx, record, embeddingOptions, options);
         }
         await progress(ctx, { stage: "indexing", completed: index, total: scenes.length }, options);
+        // The scene's excerpts are embedded in one request and saved together, after it: each excerpt saved and then
+        // saved again with its vector rewrote the chat's whole memory table twice. A stop during the request saves
+        // none of them, so the next run writes them with their vectors.
+        const created: StoredRecord[] = [];
+        const toEmbed: StoredRecord[] = [];
         for (let offset = 0; offset < source.length; offset += 3) {
           const chunk = source.slice(offset, offset + 3);
           const candidate = buildRecord(ctx, scene, "excerpt", [], chunk, logMessages(ctx, chunk));
@@ -3793,11 +3864,12 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
             previousRecord && (!previousRecord.enabled || recordValid(ctx, previousRecord))
               ? previousRecord
               : candidate;
-          if (record === candidate) await put(ctx, candidate, options);
+          if (record === candidate) created.push(candidate);
           retained.add(record.id);
-          if (record === candidate || !ctx.settings.decisionEnabled)
-            await embedRecord(ctx, record, embeddingOptions, options);
+          if (record === candidate || !ctx.settings.decisionEnabled) toEmbed.push(record);
         }
+        const embedded = await embedRecords(toEmbed, embeddingOptions, options);
+        await putAll(ctx, [...created, ...embedded.filter((record) => !created.includes(record))], options);
       }
     }
     await validateSnapshot(ctx, ctx.messages, options);

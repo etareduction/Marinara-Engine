@@ -2413,7 +2413,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       enabledParameters?.reasoningEffort === false
         ? undefined
         : reasoningEffort === null && !resolvedEffort
-          ? providerLower === "openai_chatgpt"
+          ? providerLower === "openai_chatgpt" || providerLower === "grok_subscription"
             ? undefined
             : "none"
           : (resolvedEffort ?? undefined);

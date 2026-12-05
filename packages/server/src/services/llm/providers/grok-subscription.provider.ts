@@ -21,7 +21,11 @@ import {
 import { isDebugAgentsEnabled } from "../../../config/runtime-config.js";
 import { logger, logDebugOverride } from "../../../lib/logger.js";
 import { DATA_DIR } from "../../../utils/data-dir.js";
-import { estimateTextTokens } from "@marinara-engine/shared";
+import {
+  estimateTextTokens,
+  isXaiConfigurableReasoningModel,
+  supportsXhighReasoningEffort,
+} from "@marinara-engine/shared";
 
 // The scratch cwd must live OUTSIDE any git checkout: the grok CLI walks up
 // from its working directory to the nearest repo root and indexes the whole
@@ -138,6 +142,20 @@ function stripAnsi(value: string): string {
 function normalizeGrokCliModelForFlag(model: string): string {
   const trimmed = model.trim();
   return STALE_GROK_CLI_MODEL_IDS.has(trimmed) ? "" : trimmed;
+}
+
+/**
+ * The CLI's `--reasoning-effort` for a request, or null to send none. Only Grok models whose effort the CLI sets take
+ * one (`grok models` lists low, medium and high, and extra high from Grok 4.6). Off and an unset level send nothing,
+ * so the CLI keeps the model's own default, high for each of them: a Grok model cannot turn reasoning off.
+ */
+export function grokCliReasoningEffort(
+  model: string,
+  effort: ChatOptions["reasoningEffort"],
+): "low" | "medium" | "high" | "xhigh" | null {
+  if (!effort || effort === "none" || !isXaiConfigurableReasoningModel(model)) return null;
+  if (effort === "xhigh" || effort === "max") return supportsXhighReasoningEffort(model) ? "xhigh" : "high";
+  return effort;
 }
 
 function normalizeGrokCliContextWindow(value: unknown): number {
@@ -443,10 +461,15 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
       grokScratchDir,
     ];
     if (cliModel) args.push("-m", cliModel);
+    const effort = this.shouldSendParameter(options, "reasoningEffort")
+      ? grokCliReasoningEffort(cliModel, options.reasoningEffort)
+      : null;
+    if (effort) args.push("--reasoning-effort", effort);
 
     logger.debug(
-      "[grok-subscription] running grok CLI model=%s promptChars=%d maxContext=%d",
+      "[grok-subscription] running grok CLI model=%s effort=%s promptChars=%d maxContext=%d",
       cliModel || "(cli default)",
+      effort ?? "(cli default)",
       prompt.length,
       maxContext,
     );

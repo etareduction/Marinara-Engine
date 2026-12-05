@@ -177,7 +177,7 @@ const NEVER_SENT: Record<string, GenerationParameterKey[]> = {
     "assistantReasoningPrefill",
     "customParameters",
   ],
-  // The Grok CLI takes the prompt only.
+  // The Grok CLI takes the prompt and, for Grok models that have one, a reasoning effort.
   grok_subscription: [
     "temperature",
     "maxTokens",
@@ -185,7 +185,6 @@ const NEVER_SENT: Record<string, GenerationParameterKey[]> = {
     "topK",
     "frequencyPenalty",
     "presencePenalty",
-    "reasoningEffort",
     "verbosity",
     "serviceTier",
     "assistantReasoningPrefill",
@@ -275,6 +274,8 @@ export function relevantGenerationParameters(context: GenerationParameterContext
     !!resolveProviderReasoningEffort({ provider, model, reasoningEffort: context.reasoningEffort });
   const hidden = new Set<GenerationParameterKey>(NEVER_SENT[provider] ?? []);
   const hide = (...keys: GenerationParameterKey[]) => keys.forEach((key) => hidden.add(key));
+  // The Grok CLI gets an effort only for a Grok model that takes one; a blank model is the CLI's own default model.
+  if (provider === "grok_subscription" && !isXaiConfigurableReasoningModel(model)) hide("reasoningEffort");
 
   if (model) {
     // Providers with a built-in catalog send only max tokens and custom parameters for a model they do not know.
@@ -427,6 +428,7 @@ export function reasoningEffortChoices(
   const caps = context.capabilities ?? null;
   // ChatGPT (Codex) has no off level; sending nothing keeps the model's own default.
   const minimalDefault = (provider === "google" || provider === "google_vertex") && usesGeminiMinimalDefault(model);
+  // The Grok CLI is sent no level either, and its Grok models then reason at high.
   const off: GenerationParameterChoice<null> = minimalDefault
     ? { value: null, label: null, kind: "default", providerDefault: "minimal" }
     : provider === "openai_chatgpt"
@@ -438,7 +440,9 @@ export function reasoningEffortChoices(
             ? { description: `Provider default: ${caps.defaultEffort}`, providerDefault: caps.defaultEffort }
             : {}),
         }
-      : { value: null, label: null };
+      : provider === "grok_subscription"
+        ? { value: null, label: null, kind: "default", providerDefault: "high" }
+        : { value: null, label: null };
 
   if (caps?.effortLevels && caps.effortLevels.length > 0) {
     const groups = new Map<string, GenerationParameterChoice<StoredEffortLevel>>();

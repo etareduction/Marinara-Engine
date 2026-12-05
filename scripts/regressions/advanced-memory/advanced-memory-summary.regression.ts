@@ -334,8 +334,13 @@ try {
       .slice(unrestrictedStart)
       .find((request) => !request.instructions?.startsWith("Identify scene transitions"))!;
     assert(unrestrictedRequest.instructions?.includes(DEFAULT_CHAT_SUMMARY_PROMPT));
-    assert(unrestrictedRequest.instructions?.includes("Write shared events as plain prose"));
+    assert(unrestrictedRequest.instructions?.includes("Write the whole recap as plain prose."));
     assert(!unrestrictedRequest.instructions?.includes("Keep character knowledge separate when POVs switch."));
+    // Without the POV instruction there is no condition syntax to follow, so the model would invent its own tags.
+    assert(
+      !unrestrictedRequest.instructions?.includes("Use character conditions"),
+      `a ${mode} chat without POV separation asks for no character conditions`,
+    );
   }
   const correctionChat = await createChat("Archive preserves corrections across separate POVs");
   await chats.update(correctionChat.id, { characterIds: [borrower.id, otherPov.id, narratorActor.id] });
@@ -419,6 +424,7 @@ try {
     .find((request) => !request.instructions?.startsWith("Identify scene transitions"))!;
   assert(povRequest.instructions?.startsWith("Keep character knowledge separate when POVs switch."));
   assert.match(povRequest.instructions!, /\{\{#if char == "Exact Name"\}\}/u);
+  assert(povRequest.instructions?.includes("Use character conditions only for facts private to a subset of participants."));
   assert.match(povRequest.instructions!, /The narrator is "Narrator"/u);
   assert(JSON.stringify(povRequest.input).includes("PANTALONE_SOURCE"), "the cutoff recap includes the second POV");
   await memory.checkScenesAfterGeneration(povChat.id);

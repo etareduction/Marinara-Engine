@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // What Marinara asks of the Grok CLI and what it reads back: real token use from the streamed JSON result, no tools,
-// and none of the coding-agent setup in the home folder. A fake `grok` answers; no real CLI or model runs.
+// none of the coding-agent setup in the home folder, and none of the CLI's own coding-agent prompt, skill list or
+// workspace message. A fake `grok` answers; no real CLI or model runs.
 const directory = await mkdtemp(join(tmpdir(), "marinara-grok-usage-"));
 process.env.DATA_DIR = directory;
 process.env.MARINARA_ENV_FILE = join(directory, ".env");
@@ -111,6 +112,24 @@ try {
       assert.equal(env[`GROK_${vendor}_${surface}_ENABLED`], "false", `${vendor} ${surface} stay out of the request`);
     }
   }
+  assert.equal(env.GROK_WORKFLOWS, "0", "the CLI's workflow list stays out of the request");
+
+  // The agent the CLI runs as: Marinara's prompt is the whole system prompt on every model, with no skill list, no
+  // AGENTS.md files and no workspace message before the transcript.
+  assert.ok(!args.includes("--system-prompt-override"), "the override only reached the CLI's default model");
+  const agent = await readFile(value("--agent"), "utf8");
+  const [, frontmatter = "", body = ""] = agent.split(/^---$/m);
+  const fields = Object.fromEntries(
+    frontmatter
+      .trim()
+      .split("\n")
+      .map((line) => [line.slice(0, line.indexOf(":")), line.slice(line.indexOf(":") + 1).trim()]),
+  );
+  assert.equal(fields.promptMode, "full", "the agent's body replaces the CLI's coding-agent prompt");
+  assert.equal(fields.discoverSkills, "false", "no skill list");
+  assert.equal(fields.agents_md, "false", "no AGENTS.md files");
+  assert.equal(fields.userMessageTemplate, '""', "no workspace details or account rules before the transcript");
+  assert.match(body.trim(), /^You are Marinara Engine's one-shot chat completion backend\./);
 
   // A CLI that prints plain text still answers, with estimated usage.
   stdout = "A plain reply.";

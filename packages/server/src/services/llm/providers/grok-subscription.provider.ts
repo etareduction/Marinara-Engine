@@ -54,13 +54,37 @@ const STALE_GROK_CLI_MODEL_IDS = new Set(["grok-build-latest", "grok-build-0.1"]
 /**
  * The CLI also loads a coding agent's setup from the home folder: Claude Code and Cursor rules, CLAUDE.md files,
  * skills, hooks and MCP servers. None of it belongs in a chat request, and the rules went to xAI with every prompt
- * (about 5k tokens on one machine). These switch each source off for Marinara's calls only.
+ * (about 5k tokens on one machine). These switch each source off for Marinara's calls only, and `GROK_WORKFLOWS` drops
+ * the list of the CLI's workflows from the request.
  */
-const GROK_CLI_ENV: Record<string, string> = Object.fromEntries(
-  ["CLAUDE", "CURSOR"].flatMap((vendor) =>
-    ["SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS"].map((surface) => [`GROK_${vendor}_${surface}_ENABLED`, "false"]),
+const GROK_CLI_ENV: Record<string, string> = {
+  ...Object.fromEntries(
+    ["CLAUDE", "CURSOR"].flatMap((vendor) =>
+      ["SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS"].map((surface) => [`GROK_${vendor}_${surface}_ENABLED`, "false"]),
+    ),
   ),
-);
+  GROK_WORKFLOWS: "0",
+};
+/**
+ * The agent definition Marinara runs the CLI as (`--agent`). The CLI's default agent sends its own coding-agent prompt,
+ * a list of every skill it finds (in the home folder, its bundled set and plugins: about 4.5k tokens on one machine),
+ * and a message of workspace details and the account's coding rules before the transcript. A chat request has no tools
+ * and can use none of them. `promptMode: full` makes the body below the whole system prompt, on every model:
+ * `--system-prompt-override` only replaced the prompt on the CLI's default model. The rest turns off skill discovery,
+ * AGENTS.md files and that message.
+ */
+const GROK_CLI_AGENT_DEFINITION = `---
+name: marinara-one-shot
+description: Marinara Engine's one-shot chat completion backend.
+promptMode: full
+discoverSkills: false
+agents_md: false
+userMessageTemplate: ""
+---
+
+${GROK_CLI_SYSTEM_PROMPT}
+`;
+let grokAgentFilePromise: Promise<string> | null = null;
 
 type GrokCliJsonUsage = {
   input_tokens?: unknown;
@@ -142,6 +166,20 @@ function grokCliErrorOutput(stdout: string): string {
 function getGrokScratchDir(): Promise<string> {
   grokScratchDirPromise ??= mkdtemp(GROK_SCRATCH_PREFIX);
   return grokScratchDirPromise;
+}
+
+/** Written once per process: parallel requests share the file, so it is never rewritten while a CLI may read it. */
+function getGrokAgentFile(): Promise<string> {
+  grokAgentFilePromise ??= (async () => {
+    const file = join(GROK_PROMPT_DIR, "one-shot-agent.md");
+    await mkdir(GROK_PROMPT_DIR, { recursive: true, mode: 0o700 });
+    await writeFile(file, GROK_CLI_AGENT_DEFINITION, { encoding: "utf8", mode: 0o600 });
+    return file;
+  })().catch((err: unknown) => {
+    grokAgentFilePromise = null;
+    throw err;
+  });
+  return grokAgentFilePromise;
 }
 
 export interface GrokCliModel {
@@ -463,7 +501,7 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
     // chat requests share the prompt dir; removed after the CLI exits. Keep
     // prompt files outside --cwd so the model's file tools cannot discover the
     // transcript by listing the CLI workspace.
-    await mkdir(GROK_PROMPT_DIR, { recursive: true, mode: 0o700 });
+    const agentFile = await getGrokAgentFile();
     const grokScratchDir = await getGrokScratchDir();
     const promptFile = join(GROK_PROMPT_DIR, `prompt-${randomUUID()}.txt`);
     await writeFile(promptFile, prompt, { encoding: "utf8", mode: 0o600 });
@@ -477,8 +515,8 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
       // like a hung provider.
       "--output-format",
       "streaming-json",
-      "--system-prompt-override",
-      GROK_CLI_SYSTEM_PROMPT,
+      "--agent",
+      agentFile,
       "--verbatim",
       "--no-plan",
       "--no-subagents",

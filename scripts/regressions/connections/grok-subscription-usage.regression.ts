@@ -5,17 +5,17 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// What Marinara asks of the Grok CLI and what it reads back: real token use from the headless JSON result, no tools,
+// What Marinara asks of the Grok CLI and what it reads back: real token use from the streamed JSON result, no tools,
 // and none of the coding-agent setup in the home folder. A fake `grok` answers; no real CLI or model runs.
 const directory = await mkdtemp(join(tmpdir(), "marinara-grok-usage-"));
 process.env.DATA_DIR = directory;
 process.env.MARINARA_ENV_FILE = join(directory, ".env");
 process.env.LOG_LEVEL = "silent";
-const { GrokSubscriptionProvider, parseGrokCliJsonResult } =
+const { GrokSubscriptionProvider, parseGrokCliStreamingResult } =
   await import("../../../packages/server/src/services/llm/providers/grok-subscription.provider.js");
 const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
 
-// The JSON a real `grok -p --output-format json` printed for a 12.2k-token prompt whose start was cached.
+// The result a real `grok -p --output-format json` printed for a 12.2k-token prompt whose start was cached.
 const measured = {
   text: "Rule 9 names district 9.",
   stopReason: "end_turn",
@@ -29,9 +29,24 @@ const measured = {
     total_tokens: 12361,
   },
 };
+// The same answer as `--output-format streaming-json` prints it, in the shapes a real run printed: the command list,
+// reasoning and text deltas, a usage event for the model call (without the total), and the end event.
+const streamed = (events: object[]) => events.map((event) => `${JSON.stringify(event)}\n`).join("");
+const measuredStream = (stopReason = measured.stopReason) =>
+  streamed([
+    { type: "available_commands", tools: [], commands: ["compact", "context"] },
+    { type: "thought", data: "Looking up rule 9" },
+    { type: "thought", data: " in the transcript." },
+    { type: "text", data: "Rule 9 names " },
+    { type: "text", data: "district 9." },
+    { type: "available_commands", tools: [], commands: ["compact", "context"] },
+    { type: "usage", usage: { ...measured.usage, total_tokens: undefined }, signature: "opaque" },
+    { type: "end", stopReason, sessionId: measured.sessionId, usage: measured.usage, num_turns: 1 },
+  ]);
 
 const calls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
 let stdout = "";
+let exitCode = 0;
 childProcess.spawn = ((command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
   assert.equal(command, "grok", "the regression must never launch a real provider");
   calls.push({ args, env: options.env });
@@ -42,7 +57,7 @@ childProcess.spawn = ((command: string, args: string[], options: { env: NodeJS.P
   });
   setImmediate(() => {
     child.stdout.emit("data", Buffer.from(stdout));
-    child.emit("close", 0, null);
+    child.emit("close", exitCode, null);
   });
   return child;
 }) as unknown as typeof childProcess.spawn;
@@ -55,8 +70,9 @@ const generate = () =>
   });
 
 try {
-  // The JSON result's buckets: the prompt count includes cache reads and writes, as on OpenAI-compatible routes.
-  assert.deepEqual(parseGrokCliJsonResult(JSON.stringify(measured)), {
+  // The end event's buckets: the prompt count includes cache reads and writes, as on OpenAI-compatible routes. These
+  // are the numbers the one-shot JSON result gave for the same usage.
+  assert.deepEqual(parseGrokCliStreamingResult(measuredStream()), {
     text: "Rule 9 names district 9.",
     usage: {
       promptTokens: 12236,
@@ -68,10 +84,11 @@ try {
       finishReason: "stop",
     },
   });
-  assert.equal(parseGrokCliJsonResult("A plain reply."), null, "plain text is not a JSON result");
-  assert.deepEqual(parseGrokCliJsonResult('{"text":"No usage"}'), { text: "No usage" });
+  assert.equal(parseGrokCliStreamingResult(measuredStream("max_tokens"))?.usage?.finishReason, "length");
+  assert.equal(parseGrokCliStreamingResult("A plain reply."), null, "plain text is not a streamed result");
+  assert.deepEqual(parseGrokCliStreamingResult(streamed([{ type: "text", data: "No usage" }])), { text: "No usage" });
 
-  stdout = JSON.stringify(measured);
+  stdout = measuredStream();
   const result = await generate();
   assert.equal(result.content, "Rule 9 names district 9.");
   assert.equal(result.usage?.cachedPromptTokens, 12160, "cache reads reach the usage");
@@ -79,7 +96,7 @@ try {
 
   const { args, env } = calls.at(-1)!;
   const value = (flag: string) => args[args.indexOf(flag) + 1];
-  assert.equal(value("--output-format"), "json");
+  assert.equal(value("--output-format"), "streaming-json", "reasoning summaries stream while the model thinks");
   assert.ok(args.includes("--verbatim"), "the prompt is sent as written");
   // Allowing one tool and removing it leaves none; the always-on MCP tools go too.
   assert.equal(value("--tools"), "read_file");
@@ -101,8 +118,23 @@ try {
   assert.equal(plain.content, "A plain reply.");
   assert.equal(plain.usage?.cachedPromptTokens, undefined);
   assert.ok((plain.usage?.promptTokens ?? 0) > 0);
+
+  // A failed run quotes the CLI's error event, not the reasoning printed before it.
+  stdout = streamed([
+    { type: "thought", data: "Private reasoning" },
+    { type: "error", message: "Couldn't set model 'grok-4.7': Invalid params: \"unknown model id\"." },
+  ]);
+  exitCode = 1;
+  await assert.rejects(generate(), (error: Error) => {
+    assert.match(error.message, /Selected Grok CLI model "grok-4\.7" is not available/);
+    assert.match(error.message, /unknown model id/);
+    assert.doesNotMatch(error.message, /Private reasoning|"type"/);
+    return true;
+  });
 } finally {
   await rm(directory, { recursive: true, force: true });
 }
 
-console.log("Grok CLI requests carry no tools or home setup, and their usage reports the CLI's cache reads.");
+console.log(
+  "Grok CLI requests stream their result, carry no tools or home setup, and their usage reports the CLI's cache reads.",
+);

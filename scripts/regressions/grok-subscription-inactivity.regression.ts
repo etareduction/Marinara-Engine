@@ -13,7 +13,9 @@ process.env.MARINARA_ENV_FILE = join(directory, ".env");
 process.env.LOG_LEVEL = "silent";
 const { GrokSubscriptionProvider, fetchGrokCliModels } =
   await import("../../packages/server/src/services/llm/providers/grok-subscription.provider.js");
-const { withLlmRequestTimeout } = await import("../../packages/server/src/services/llm/base-provider.js");
+const { withLlmInactivityTimeout, withLlmRequestTimeout } =
+  await import("../../packages/server/src/services/llm/base-provider.js");
+const { DEFAULT_AGENT_CALL_TIMEOUT_MS } = await import("../../packages/server/src/config/runtime-config.js");
 const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
 const originalSpawn = childProcess.spawn;
 const originalSetTimeout = globalThis.setTimeout;
@@ -73,6 +75,23 @@ class Child extends EventEmitter {
   }
   get promptFile() {
     return this.args[this.args.indexOf("--prompt-file") + 1];
+  }
+  private print(events: object[]) {
+    this.data("stdout", events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+  }
+  // Like the real CLI: `streaming-json` prints each reasoning summary as it comes, while the one-shot `json` format
+  // prints nothing until the answer is done.
+  think(summary: string) {
+    if (this.args.includes("streaming-json")) this.print([{ type: "thought", data: summary }]);
+  }
+  answer(text: string, usage: object) {
+    if (this.args.includes("streaming-json"))
+      this.print([
+        { type: "text", data: text },
+        { type: "end", stopReason: "end_turn", usage },
+      ]);
+    else this.print([{ text, stopReason: "end_turn", usage }]);
+    this.close();
   }
 }
 const spawned = new Set<Child>();
@@ -167,6 +186,56 @@ try {
     await cleaned(call.child);
   }
   {
+    // A high-effort pass that reasons for twelve minutes, more than twice the agent timeout, streaming a summary every
+    // eight seconds as a real one does, keeps the agent call alive and completes.
+    nextSpawn = Promise.withResolvers<Child>();
+    const result = withLlmInactivityTimeout(DEFAULT_AGENT_CALL_TIMEOUT_MS, (signal) =>
+      provider.chatComplete([{ role: "user", content: "Fixture" }], { model: "grok-4.7", stream: true, signal }),
+    );
+    const child = await nextSpawn.promise;
+    await flush();
+    for (let elapsed = 0; elapsed < 12 * 60_000; elapsed += 8_000) {
+      await advance(8_000);
+      child.think("Weighing which events the summary keeps.");
+    }
+    assert.deepEqual(child.kills, [], "streamed reasoning renews the agent timeout and the CLI's own silence limit");
+    child.answer("The summary.", { input_tokens: 40, cache_read_input_tokens: 9000, output_tokens: 30000 });
+    const completion = await result;
+    assert.equal(completion.content, "The summary.");
+    assert.equal(completion.usage?.cachedPromptTokens, 9000, "the streamed result still reports cache reads");
+    await cleaned(child);
+  }
+  {
+    // A CLI that stops printing still trips the agent timeout, which stops the process.
+    nextSpawn = Promise.withResolvers<Child>();
+    let completion: Promise<unknown> | undefined;
+    const result = withLlmInactivityTimeout(
+      DEFAULT_AGENT_CALL_TIMEOUT_MS,
+      (signal) =>
+        (completion = provider.chatComplete([{ role: "user", content: "Fixture" }], {
+          model: "grok-4.7",
+          stream: true,
+          signal,
+        })),
+    );
+    const rejected = assert.rejects(
+      result,
+      new RegExp(`timed out after ${DEFAULT_AGENT_CALL_TIMEOUT_MS} ms without provider activity`),
+    );
+    const child = await nextSpawn.promise;
+    await flush();
+    child.think("Starting.");
+    await advance(DEFAULT_AGENT_CALL_TIMEOUT_MS - 1);
+    assert.deepEqual(child.kills, []);
+    await advance(1);
+    assert.deepEqual(child.kills, ["SIGTERM"], "silence past the agent timeout stops the CLI");
+    await rejected;
+    await advance(2_000);
+    child.close(1);
+    await completion?.catch(() => {});
+    await cleaned(child);
+  }
+  {
     nextSpawn = Promise.withResolvers<Child>();
     const result = fetchGrokCliModels();
     const rejected = assert.rejects(result, /models lookup timed out after 30s\./);
@@ -184,7 +253,7 @@ try {
     await cleaned(child);
   }
   console.info(
-    "Grok CLI inactivity: active generation, finite silence, user stop, cleanup and bounded model discovery passed.",
+    "Grok CLI inactivity: active generation, streamed reasoning past the agent timeout, finite silence, user stop, cleanup and bounded model discovery passed.",
   );
 } finally {
   childProcess.spawn = originalSpawn;

@@ -72,20 +72,10 @@ type GrokCliJsonUsage = {
 };
 
 /**
- * The text and usage of the CLI's headless JSON result (`--output-format json`). The CLI reports uncached input, cache
- * reads and cache writes as separate buckets; the prompt count here includes all three, as on OpenAI-compatible
- * routes. Returns null for output that is not that JSON object.
+ * The CLI reports uncached input, cache reads and cache writes as separate buckets; the prompt count here includes all
+ * three, as on OpenAI-compatible routes.
  */
-export function parseGrokCliJsonResult(stdout: string): { text: string; usage?: LLMUsage } | null {
-  const trimmed = stripAnsi(stdout).trim();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed.slice(trimmed.indexOf("{")));
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || typeof (parsed as { text?: unknown }).text !== "string") return null;
-  const { text, usage, stopReason } = parsed as { text: string; usage?: GrokCliJsonUsage; stopReason?: unknown };
+function grokCliResult(text: string, usage: GrokCliJsonUsage | undefined, stopReason: unknown) {
   if (!usage || typeof usage !== "object") return { text };
   const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0);
   const cachedPromptTokens = count(usage.cache_read_input_tokens);
@@ -102,8 +92,51 @@ export function parseGrokCliJsonResult(stdout: string): { text: string; usage?: 
       cacheWritePromptTokens,
       ...(count(usage.reasoning_tokens) ? { completionReasoningTokens: count(usage.reasoning_tokens) } : {}),
       finishReason: stopReason === "max_tokens" ? "length" : "stop",
-    },
+    } satisfies LLMUsage,
   };
+}
+
+type GrokCliEvent = { type: string; data?: unknown; message?: unknown; usage?: GrokCliJsonUsage; stopReason?: unknown };
+
+/** The lines of `--output-format streaming-json` output that are events: JSON objects with a `type`. */
+function readGrokCliEvents(stdout: string): GrokCliEvent[] {
+  return stripAnsi(stdout)
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      if (!line.trimStart().startsWith("{")) return [];
+      try {
+        const event: unknown = JSON.parse(line);
+        return event && typeof event === "object" && typeof (event as { type?: unknown }).type === "string"
+          ? [event as GrokCliEvent]
+          : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/**
+ * The text and usage of the CLI's streamed result (`--output-format streaming-json`), one JSON event per line:
+ * `thought` and `text` deltas while the model works, then an `end` event with the stop reason and the turn's usage.
+ * Returns null for output with no events.
+ */
+export function parseGrokCliStreamingResult(stdout: string): { text: string; usage?: LLMUsage } | null {
+  const events = readGrokCliEvents(stdout);
+  if (!events.length) return null;
+  const text = events
+    .map((event) => (event.type === "text" && typeof event.data === "string" ? event.data : ""))
+    .join("");
+  const end = events.filter((event) => event.type === "end").at(-1);
+  return grokCliResult(text, end?.usage, end?.stopReason);
+}
+
+/** What to quote from the CLI's output in an error: its error events, or all of it when it printed no events. */
+function grokCliErrorOutput(stdout: string): string {
+  const events = readGrokCliEvents(stdout);
+  if (!events.length) return stdout;
+  return events
+    .flatMap((event) => (event.type === "error" && typeof event.message === "string" ? [event.message] : []))
+    .join("\n");
 }
 
 function getGrokScratchDir(): Promise<string> {
@@ -438,9 +471,12 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
       "--no-auto-update",
       "--prompt-file",
       promptFile,
-      // JSON reports real token use, cache reads included; plain output had only estimates.
+      // Streamed JSON reports real token use, cache reads included; plain output had only estimates. It also prints a
+      // reasoning summary every few seconds while the model thinks, and each chunk of output renews the inactivity
+      // timeout. The one-shot `json` format printed nothing until the answer was done, so a long reasoning pass looked
+      // like a hung provider.
       "--output-format",
-      "json",
+      "streaming-json",
       "--system-prompt-override",
       GROK_CLI_SYSTEM_PROMPT,
       "--verbatim",
@@ -491,7 +527,7 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
       if (result.code !== 0) {
         const detail = compactGrokError(
           result.stderr,
-          result.stdout,
+          grokCliErrorOutput(result.stdout),
           `grok exited with code ${result.code ?? "unknown"}`,
         );
         if (cliModel && /unknown model id|couldn'?t set model|run `?grok models`?/i.test(detail)) {
@@ -510,15 +546,18 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
       }
 
       // A CLI that printed plain text instead still answers; its usage stays an estimate.
-      const json = parseGrokCliJsonResult(result.stdout);
-      const text = (json ? json.text : stripAnsi(result.stdout)).trim();
+      const streamed = parseGrokCliStreamingResult(result.stdout);
+      const text = (streamed ? streamed.text : stripAnsi(result.stdout)).trim();
       if (!text) {
-        const detail = compactGrokError(result.stderr, result.stdout, "empty response");
+        const detail = compactGrokError(result.stderr, grokCliErrorOutput(result.stdout), "empty response");
         throw new Error(`Grok CLI returned no content (${detail}).`);
       }
 
+      // ponytail: the answer is still yielded whole once the CLI exits, so Grok replies don't stream into the chat.
+      // Yielding the `text` deltas as they arrive would, but chatComplete() returns a partial reply rather than an
+      // error when a stream fails after its first chunk; a CLI that fails mid-answer must still surface as an error.
       yield text;
-      if (json?.usage) return json.usage;
+      if (streamed?.usage) return streamed.usage;
       const completionTokens = estimateTextTokens(text);
       const promptTokens = estimateTextTokens(prompt);
       return {

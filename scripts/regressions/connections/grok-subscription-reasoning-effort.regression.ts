@@ -37,7 +37,7 @@ childProcess.spawn = ((command: string, args: string[], options: { cwd: string }
     kill: () => true,
   });
   setImmediate(() => {
-    child.stdout.emit("data", Buffer.from(JSON.stringify({ text: "Done." })));
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({ type: "text", data: "Done." })}\n`));
     child.emit("close", 0, null);
   });
   return child;

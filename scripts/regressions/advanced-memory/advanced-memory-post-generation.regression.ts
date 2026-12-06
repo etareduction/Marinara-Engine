@@ -313,6 +313,12 @@ await app.register(chatsRoutes, { prefix: "/api/chats" });
 const chatIds: string[] = [];
 // Updating continuity asks for half the text it shortens (#8820).
 const halfOf = (text: string) => Math.floor(estimateChatSummaryTokens(text) / 2);
+// The request gives that half in words.
+const halfWords = (text: string) =>
+  Math.round(
+    [...new Intl.Segmenter(undefined, { granularity: "word" }).segment(text)].filter((word) => word.isWordLike).length /
+      2,
+  );
 // A Helper that shortens what it is sent: each run of a repeated word becomes "SHORT" and the word once.
 const shortReply = (prompt: string) =>
   (JSON.parse(prompt).at(-1).content as string).replace(/(\S+)(?: \1)+/gu, "SHORT $1");
@@ -1394,15 +1400,24 @@ try {
     calls.length = 0;
     assert(!(await generateConstants()).body.includes('"type":"error"'));
     await memory.checkScenesAfterGeneration(constantsChat.id, { blocking: false });
+    // After the main reply the summary goes in parts of at most 4,096 tokens, one request each; parts of this
+    // repeated text that read the same reuse the first one's reply.
     assert.deepEqual(
       calls.map((call) => call.kind),
-      ["main", "summary"],
+      ["main", ...calls.slice(1).map(() => "summary")],
     );
-    const combine = calls[1]!;
-    // The share decides when; the request asks for half the summary, whatever the budget (#8820).
-    assert(combine.messages[0]!.content.includes(`about ${halfOf(combine.messages[1]!.content)} tokens, about half`));
+    assert(calls.length > 1);
+    for (const combine of calls.slice(1)) {
+      assert(estimateChatSummaryTokens(combine.messages[1]!.content) <= 4096);
+      // The share decides when; each request asks for half its part, whatever the budget (#8820).
+      assert(
+        combine.messages[0]!.content.includes(
+          `about half its current length: ${halfWords(combine.messages[1]!.content)} words`,
+        ),
+      );
+      assert.doesNotMatch(JSON.stringify(combine.messages), /STILL_LIVE_SUMMARY/u);
+    }
     assert(JSON.stringify(calls[0]!.messages).includes(content.trim()), "the crossing reply keeps its constants");
-    assert.doesNotMatch(JSON.stringify(combine.messages), /STILL_LIVE_SUMMARY/u);
     const afterCombine = JSON.parse((await chats.getById(constantsChat.id))!.metadata).summaryEntries;
     assert.deepEqual(
       afterCombine.find((entry: { id: string }) => entry.id === liveConstant.id),
@@ -1417,17 +1432,18 @@ try {
   });
   calls.length = 0;
   await memory.checkScenesAfterGeneration(constantsChat.id, { blocking: false });
+  assert(calls.length > 0);
   assert.deepEqual(
     calls.map((call) => call.kind),
-    ["summary"],
+    calls.map(() => "summary"),
   );
   assert.match(JSON.stringify(calls[0]!.messages), /Dottore CHAR_CONSTANT/u);
 
   const largeConstants = [{ ...beforeConstants[0], content: "CONSTANTS_ONLY_SOURCE ".repeat(1500) }];
   assert(estimateChatSummaryTokens(largeConstants[0].content) > 7000);
   assert(estimateChatSummaryTokens(largeConstants[0].content) < 10_000);
-  summaryResponse = `ARCHIVED_RECAP ${"COMPACTED_CONSTANT ".repeat(1450)}`;
-  assert(estimateChatSummaryTokens(summaryResponse) <= 7000);
+  // The summary goes in parts of at most 4,096 tokens, and each reply is shorter than its part.
+  summaryReply = (prompt) => `ARCHIVED_RECAP ${shortReply(prompt)}`;
   await chats.patchMetadata(constantsChat.id, { summaryEntries: largeConstants });
   let releaseHelper!: () => void;
   summaryGate = new Promise<void>((resolve) => {
@@ -1468,7 +1484,7 @@ try {
   assert(combinedText.includes("CONSTANTS_ONLY_SOURCE"));
   assert.match(
     combinedRequest.messages[0]!.content,
-    new RegExp(`about ${halfOf(combinedText)} tokens, about half its current length`, "u"),
+    new RegExp(`about half its current length: ${halfWords(combinedText)} words`, "u"),
     "the helper is asked for half the summary, not the 70% allocation",
   );
   assert.doesNotMatch(
@@ -1516,13 +1532,14 @@ try {
     if (index === 0)
       assert.match(tail, /"type":"agent_progress"[^\n]*"type":"advanced-recall"[^\n]*"stage":"received"/u);
   }
+  const summaryCalls = calls.filter((call) => call.kind === "summary").length;
   await memory.checkScenesAfterGeneration(constantsChat.id, { blocking: false });
   assert.equal(
     calls.filter((call) => call.kind === "summary").length,
-    1,
+    summaryCalls,
     "a result within the constant share needs no paid retry",
   );
-  summaryResponse = undefined;
+  summaryReply = undefined;
   const combinedEntries = JSON.parse((await chats.getById(constantsChat.id))!.metadata).summaryEntries;
   assert.equal(combinedEntries.filter((entry: { enabled: boolean }) => entry.enabled).length, 1);
   assert.equal(
@@ -1683,10 +1700,13 @@ try {
     ],
   });
   await memory.checkScenesAfterGeneration(privateChat.id, { blocking: false });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.kind, "summary");
-  assert.match(JSON.stringify(calls[0]!.messages), /PRIVATE_A_CONSTANT/u);
-  assert.doesNotMatch(JSON.stringify(calls[0]!.messages), /PRIVATE_B_CONSTANT/u);
+  // Maukie's 8k-token text goes in parts of at most 4,096 tokens.
+  assert(calls.length > 0);
+  for (const call of calls) {
+    assert.equal(call.kind, "summary");
+    assert.match(JSON.stringify(call.messages), /PRIVATE_A_CONSTANT/u);
+    assert.doesNotMatch(JSON.stringify(call.messages), /PRIVATE_B_CONSTANT/u);
+  }
   const privateAfter = JSON.parse((await chats.getById(privateChat.id))!.metadata).summaryEntries;
   assert.deepEqual(
     privateAfter.find((entry: { id: string }) => entry.id === "private-1"),
@@ -1803,7 +1823,8 @@ try {
   calls.length = 0;
   await memory.checkScenesAfterGeneration(macroChat.id, { blocking: false });
   assert.deepEqual(
-    calls.map((call) => call.messages[1]!.content.split(" ")[0]),
+    // The 4,400-token shared text goes in two parts of at most 4,096 tokens.
+    [...new Set(calls.map((call) => call.messages[1]!.content.split(" ")[0]))],
     ["MAUKIE_SECTION", "PANTALONE_SECTION", "STABLE_CONSTANT"],
     "shared-mode compaction must not resolve a mixed-POV template as only the first character",
   );
@@ -1847,9 +1868,9 @@ try {
   assert.doesNotMatch(JSON.stringify(calls[0]!.messages), /AAAA|BBBB/u);
   // The target is half the summary (#8820), not the little room the template leaves (#6512), and the reply may be
   // as long as the summary and 1,024 tokens more.
-  const askedTokens = Number(/about (\d+) tokens, about half/u.exec(calls[0]!.messages[0]!.content)?.[1]);
-  assert.equal(askedTokens, halfOf(longConstant.content), `the target is half the summary: ${askedTokens}`);
-  assert.equal(calls[0]!.maxTokens, 2 * askedTokens + 1024);
+  const askedWords = Number(/about half its current length: (\d+) words/u.exec(calls[0]!.messages[0]!.content)?.[1]);
+  assert.equal(askedWords, halfWords(longConstant.content), `the target is half the summary: ${askedWords}`);
+  assert.equal(calls[0]!.maxTokens, 2 * halfOf(longConstant.content) + 1024);
   const softBudgetAfter = JSON.parse((await chats.getById(macroChat.id))!.metadata).summaryEntries;
   assert.deepEqual(
     softBudgetAfter.find((entry: { id: string }) => entry.id === tightTemplate.id),
@@ -2776,7 +2797,7 @@ try {
     ),
   });
   summaryReply = (prompt) => {
-    const target = Number(/about (\d+) tokens, about half/u.exec(prompt)?.[1]) || 0;
+    const target = halfOf(JSON.parse(prompt).at(-1).content);
     let pad = "PAD";
     while (estimateChatSummaryTokens(pad) < target) pad += " PAD";
     return pad;

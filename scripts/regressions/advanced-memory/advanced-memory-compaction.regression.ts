@@ -53,8 +53,10 @@ const chats = createChatsStorage(db);
 const memory = createAdvancedMemoryService(db);
 type Entry = ReturnType<typeof createChatSummaryEntry>;
 const half = (text: string) => Math.floor(estimateChatSummaryTokens(text) / 2);
+const wordCount = (text: string) =>
+  [...new Intl.Segmenter(undefined, { granularity: "word" }).segment(text)].filter((word) => word.isWordLike).length;
 const sizeLine = (text: string) =>
-  `Shorten it to about ${half(text)} tokens, about half its current length. Return only the shortened summary.`;
+  `Rewrite it at about half its current length: ${Math.round(wordCount(text) / 2)} words (it is now ${wordCount(text)} words). Cut dialogue quotes, sensory and physical detail, moment-to-moment beats and anything said twice, and merge related events. Keep every event that changes the story or a relationship, in chronological order. Return only the shortened summary.`;
 // The output reserve is Chat Summary's 4,096 default, raised to 8,196; the cap is the text's size and 1,024 more.
 const cap = (text: string) => Math.min(8196, 2 * half(text) + 1024);
 /** Every `{{#if …}}` opening tag, once. */
@@ -314,6 +316,31 @@ try {
     const maukieView = await view(departed.chat.id, maukie.id);
     assert.match(maukieView, /SHARED_WALK SHARED_LATER/u);
     assert.doesNotMatch(maukieView, /DOTTORE|CYNO/u);
+  });
+  await test("(8) a long summary is halved in parts of at most 4,096 tokens that end at a paragraph break", async () => {
+    // A helper sent a 14k-token part returned it reworded at the same length; it halves parts this size. The window
+    // here would take all three paragraphs in one request.
+    answer = shortening;
+    requests.length = 0;
+    const paragraph = (name: string) => {
+      let text = `${name} remembered detail.`;
+      while (estimateChatSummaryTokens(text) < 1500) text += ` ${name} remembered detail.`;
+      return text;
+    };
+    const [first, second, third] = ["FIRST_DAY", "SECOND_DAY", "THIRD_DAY"].map(paragraph);
+    const long = await fixture("long", [`${first}\n\n${second}\n\n${third}`]);
+    await update(long.chat.id);
+    assert.deepEqual(
+      requests.map((item) => item.messages[1]!.content),
+      [`${first}\n\n${second}`, third!],
+      "two paragraphs fit one part, and the third starts the next",
+    );
+    for (const item of requests)
+      assert.equal(item.messages[0]!.content, `${COMBINE_PROMPT}\n\n${sizeLine(item.messages[1]!.content)}`);
+    assert.equal(
+      (await saved(long.chat.id)).find((entry) => entry.enabled)!.content,
+      `{{#if char == "Maukie"}}${shorten(`${first}\n\n${second}`)}\n\n${shorten(third!)}{{/if}}`,
+    );
   });
   await test("(#8983) a reasoning level chosen on the connection gets its thinking room in each compaction request", async () => {
     // At medium the room is 4096 rather than 1,024, so thinking cannot use up a short part's reply.

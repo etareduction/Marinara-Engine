@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // What Marinara asks of the Grok CLI and what it reads back: real token use from the streamed JSON result, no tools,
-// none of the coding-agent setup in the home folder, and none of the CLI's own coding-agent prompt, skill list or
-// workspace message. A fake `grok` answers; no real CLI or model runs.
+// none of the coding-agent setup in the home folder, none of the CLI's own coding-agent prompt, skill list or workspace
+// message, and no session left behind in the CLI's home. A fake `grok` answers; no real CLI or model runs.
 const directory = await mkdtemp(join(tmpdir(), "marinara-grok-usage-"));
 process.env.DATA_DIR = directory;
+process.env.GROK_HOME = join(directory, "grok-home");
 process.env.MARINARA_ENV_FILE = join(directory, ".env");
 process.env.LOG_LEVEL = "silent";
 const { GrokSubscriptionProvider, parseGrokCliStreamingResult } =
@@ -45,12 +47,28 @@ const measuredStream = (stopReason = measured.stopReason) =>
     { type: "end", stopReason, sessionId: measured.sessionId, usage: measured.usage, num_turns: 1 },
   ]);
 
-const calls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
+// The CLI keeps each run as a session in a folder named after its URL-encoded cwd, beside a prompt history. The user's
+// own sessions and a parallel Marinara request live there too.
+const sessionGroup = (cwd: string) => join(process.env.GROK_HOME!, "sessions", encodeURIComponent(cwd));
+const storeSession = (cwd: string, sessionId: string) => {
+  mkdirSync(join(sessionGroup(cwd), sessionId), { recursive: true });
+  writeFileSync(join(sessionGroup(cwd), sessionId, "chat_history.jsonl"), '{"type":"user","content":"rule 9"}\n');
+  writeFileSync(join(sessionGroup(cwd), "prompt_history.jsonl"), '{"prompt":"rule 9"}\n', { flag: "a" });
+};
+const userProject = join(directory, "user-project");
+const parallelRequest = join(tmpdir(), "marinara-grok-cli-parallel");
+storeSession(userProject, "01a1faa5-0000-7000-8000-000000000001");
+storeSession(parallelRequest, "01a1faa5-0000-7000-8000-000000000002");
+
+const calls: Array<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string }> = [];
 let stdout = "";
 let exitCode = 0;
-childProcess.spawn = ((command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+childProcess.spawn = ((command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }) => {
   assert.equal(command, "grok", "the regression must never launch a real provider");
-  calls.push({ args, env: options.env });
+  calls.push({ args, env: options.env, cwd: options.cwd });
+  assert.equal(args[args.indexOf("--cwd") + 1], options.cwd, "the CLI runs in the folder it is told about");
+  assert.ok(existsSync(options.cwd), "the scratch cwd exists while the CLI runs");
+  storeSession(options.cwd, measured.sessionId);
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
@@ -114,6 +132,17 @@ try {
   }
   assert.equal(env.GROK_WORKFLOWS, "0", "the CLI's workflow list stays out of the request");
 
+  // Sessions stay local and leave nothing behind: no writeback to code.grok.com, no copy in the CLI's search index, and
+  // the run's session folder and scratch cwd go once the CLI exits. The user's sessions and a parallel run's stay.
+  assert.equal(value("--storage-mode"), "local");
+  assert.equal(env.GROK_SESSION_SEARCH, "0");
+  const ran = calls.at(-1)!.cwd;
+  assert.ok(ran.startsWith(join(tmpdir(), "marinara-grok-cli-")), "the scratch cwd is outside any checkout");
+  assert.ok(!existsSync(sessionGroup(ran)), "the run's session and prompt history are removed");
+  assert.ok(!existsSync(ran), "the scratch cwd is removed");
+  assert.ok(existsSync(join(sessionGroup(userProject), "01a1faa5-0000-7000-8000-000000000001")));
+  assert.ok(existsSync(join(sessionGroup(parallelRequest), "01a1faa5-0000-7000-8000-000000000002")));
+
   // The agent the CLI runs as: Marinara's prompt is the whole system prompt on every model, with no skill list, no
   // AGENTS.md files and no workspace message before the transcript.
   assert.ok(!args.includes("--system-prompt-override"), "the override only reached the CLI's default model");
@@ -137,6 +166,7 @@ try {
   assert.equal(plain.content, "A plain reply.");
   assert.equal(plain.usage?.cachedPromptTokens, undefined);
   assert.ok((plain.usage?.promptTokens ?? 0) > 0);
+  assert.notEqual(calls.at(-1)!.cwd, ran, "each request runs in a cwd of its own");
 
   // A failed run quotes the CLI's error event, not the reasoning printed before it.
   stdout = streamed([
@@ -150,10 +180,11 @@ try {
     assert.doesNotMatch(error.message, /Private reasoning|"type"/);
     return true;
   });
+  assert.ok(!existsSync(sessionGroup(calls.at(-1)!.cwd)), "a failed run's session is removed too");
 } finally {
   await rm(directory, { recursive: true, force: true });
 }
 
 console.log(
-  "Grok CLI requests stream their result, carry no tools or home setup, and their usage reports the CLI's cache reads.",
+  "Grok CLI requests stream their result, carry no tools or home setup, leave no session behind, and their usage reports the CLI's cache reads.",
 );

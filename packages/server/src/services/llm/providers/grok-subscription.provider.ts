@@ -8,8 +8,8 @@
 // the prompt pipeline, command parsing, and tool execution.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BaseLLMProvider,
@@ -32,10 +32,9 @@ import {
 // working tree on every one-shot call (45k+ file opens and ~10s of startup
 // CPU on a full Marinara checkout — paid by every chat AND agent request
 // when this lived under DATA_DIR). The OS temp dir is never inside a repo;
-// a unique process-local directory prevents another local user from pre-creating
+// a unique directory per run prevents another local user from pre-creating
 // the cwd or replacing a predictable path with a symlink.
 const GROK_SCRATCH_PREFIX = join(tmpdir(), "marinara-grok-cli-");
-let grokScratchDirPromise: Promise<string> | null = null;
 const GROK_PROMPT_DIR = join(DATA_DIR, "grok-cli-prompts");
 const GROK_ERROR_PREVIEW_CHARS = 2000;
 const GROK_MODELS_TIMEOUT_MS = 30 * 1000;
@@ -64,6 +63,8 @@ const GROK_CLI_ENV: Record<string, string> = {
     ),
   ),
   GROK_WORKFLOWS: "0",
+  // The CLI's session search index keeps its own copy of each transcript's text, apart from the session folder.
+  GROK_SESSION_SEARCH: "0",
 };
 /**
  * The agent definition Marinara runs the CLI as (`--agent`). The CLI's default agent sends its own coding-agent prompt,
@@ -163,9 +164,41 @@ function grokCliErrorOutput(stdout: string): string {
     .join("\n");
 }
 
-function getGrokScratchDir(): Promise<string> {
-  grokScratchDirPromise ??= mkdtemp(GROK_SCRATCH_PREFIX);
-  return grokScratchDirPromise;
+/**
+ * Runs one CLI command in a scratch cwd of its own, then removes the cwd and what the CLI stored for it. The CLI keeps
+ * every run as a session under `$GROK_HOME/sessions/<URL-encoded cwd>/`: the transcript, the system prompt, and a
+ * `prompt_history.jsonl` with the full prompt. One machine had 1,561 of Marinara's requests there, 408 MB of chat
+ * transcripts. With a cwd per run, that folder holds this run alone. Only folders named after this run's own cwd are
+ * removed, so the user's own sessions and parallel requests are left alone.
+ */
+async function withGrokRunDir<T>(run: (cwd: string) => Promise<T>): Promise<T> {
+  const cwd = await mkdtemp(GROK_SCRATCH_PREFIX);
+  try {
+    return await run(cwd);
+  } finally {
+    await removeGrokRunData(cwd).catch((err: unknown) => {
+      logger.warn({ err }, "[grok-subscription] could not remove the Grok CLI session stored for %s", cwd);
+    });
+  }
+}
+
+async function removeGrokRunData(cwd: string): Promise<void> {
+  // The CLI may name the folder after the resolved path (the macOS temp dir is a symlink).
+  const cwds = new Set([cwd, await realpath(cwd).catch(() => cwd)]);
+  const sessionsDir = join(process.env.GROK_HOME?.trim() || join(homedir(), ".grok"), "sessions");
+  const groups = await readdir(sessionsDir).catch(() => [] as string[]);
+  await Promise.all(
+    groups
+      .filter((name) => {
+        try {
+          return cwds.has(decodeURIComponent(name));
+        } catch {
+          return false;
+        }
+      })
+      .map((name) => rm(join(sessionsDir, name), { recursive: true, force: true })),
+  );
+  await rm(cwd, { recursive: true, force: true });
 }
 
 /** Written once per process: parallel requests share the file, so it is never rewritten while a CLI may read it. */
@@ -371,12 +404,10 @@ function grokInstallHint(): string {
 
 async function runGrokCliCommand(
   args: string[],
-  options: { timeoutMs: number; signal?: AbortSignal; timeoutLabel: string; inactivityTimeout?: boolean },
+  options: { cwd: string; timeoutMs: number; signal?: AbortSignal; timeoutLabel: string; inactivityTimeout?: boolean },
 ): Promise<GrokCliCommandResult> {
-  const grokScratchDir = await getGrokScratchDir();
-
   const child = spawn("grok", args, {
-    cwd: grokScratchDir,
+    cwd: options.cwd,
     env: { ...process.env, ...GROK_CLI_ENV },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -456,10 +487,9 @@ async function runGrokCliCommand(
 }
 
 export async function fetchGrokCliModels(): Promise<GrokCliModel[]> {
-  const result = await runGrokCliCommand(["models"], {
-    timeoutMs: GROK_MODELS_TIMEOUT_MS,
-    timeoutLabel: "models lookup",
-  });
+  const result = await withGrokRunDir((cwd) =>
+    runGrokCliCommand(["models"], { cwd, timeoutMs: GROK_MODELS_TIMEOUT_MS, timeoutLabel: "models lookup" }),
+  );
   if (result.code !== 0) {
     const detail = compactGrokError(
       result.stderr,
@@ -502,7 +532,6 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
     // prompt files outside --cwd so the model's file tools cannot discover the
     // transcript by listing the CLI workspace.
     const agentFile = await getGrokAgentFile();
-    const grokScratchDir = await getGrokScratchDir();
     const promptFile = join(GROK_PROMPT_DIR, `prompt-${randomUUID()}.txt`);
     await writeFile(promptFile, prompt, { encoding: "utf8", mode: 0o600 });
     const args = [
@@ -531,8 +560,10 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
       "read_file,run_terminal_command,search_tool,use_tool",
       "--max-turns",
       String(GROK_CLI_MAX_TURNS),
-      "--cwd",
-      grokScratchDir,
+      // Sessions stay on this machine. In writeback mode the CLI syncs session history to code.grok.com, and xAI's
+      // remote settings choose the default. The flag is hidden from `grok --help`.
+      "--storage-mode",
+      "local",
     ];
     if (cliModel) args.push("-m", cliModel);
     const effort = this.shouldSendParameter(options, "reasoningEffort")
@@ -552,12 +583,15 @@ export class GrokSubscriptionProvider extends BaseLLMProvider {
     try {
       let result: GrokCliCommandResult;
       try {
-        result = await runGrokCliCommand(args, {
-          timeoutMs: GROK_REQUEST_TIMEOUT_MS,
-          signal: options.signal,
-          timeoutLabel: "request",
-          inactivityTimeout: true,
-        });
+        result = await withGrokRunDir((cwd) =>
+          runGrokCliCommand([...args, "--cwd", cwd], {
+            cwd,
+            timeoutMs: GROK_REQUEST_TIMEOUT_MS,
+            signal: options.signal,
+            timeoutLabel: "request",
+            inactivityTimeout: true,
+          }),
+        );
       } finally {
         await rm(promptFile, { force: true }).catch(() => {});
       }

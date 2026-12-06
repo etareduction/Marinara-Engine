@@ -295,6 +295,11 @@ function memoryReasoning(resolved: {
 
 /** A part of a summary under this many tokens is kept as it is: halving it saves less than its request's prompt costs. */
 const COMPACTION_MIN_TOKENS = 64;
+/**
+ * The most summary tokens one request is asked to halve. Sent a 14k-token piece, Grok 4.7 mostly returned it reworded
+ * at the same length, so the attempt failed; pieces of about 3,400 tokens came back at about half in five tries of five.
+ */
+const COMPACTION_PART_TOKENS = 4096;
 /** A complete `{{…}}` macro or template tag. */
 const MACRO_TAG = /\{\{[^{}]*\}\}/gu;
 /**
@@ -2459,16 +2464,27 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     const { outputBudget, window, reasoningRoom } = await summaryLimits(ctx, resolved);
     // A `{{` or `}}` outside a complete macro, which could open or close a condition around the parts after it.
     const stray = (text: string) => /\{\{|\}\}/u.test(text.replace(MACRO_TAG, ""));
-    const instruction = (target: number, macros: boolean) =>
-      `${combinePrompt}\n\nShorten it to about ${target} tokens, about half its current length. Return only the shortened summary.${macros ? " Keep every {{…}} macro exactly as written." : ""}`;
-    // A part, its prompt and a reply as long as the part fit the window; half the part fits the output reserve.
+    // The target in words, which a model can count, rather than tokens, and what to cut: every sentence of a summary
+    // reads as a durable fact the combine prompt says to keep.
+    const instruction = (count: number, macros: boolean) =>
+      `${combinePrompt}\n\nRewrite it at about half its current length: ${Math.round(count / 2)} words (it is now ${count} words). Cut dialogue quotes, sensory and physical detail, moment-to-moment beats and anything said twice, and merge related events. Keep every event that changes the story or a relationship, in chronological order. Return only the shortened summary.${macros ? " Keep every {{…}} macro exactly as written." : ""}`;
+    // A part, its prompt and a reply as long as the part fit the window; half the part fits the output reserve; and
+    // the part is short enough for the Helper to really halve.
     const space = Math.min(
       Math.floor((Math.floor(window * 0.85) - tokenSize(instruction(window, true)) - 256 - reasoningRoom) / 2),
       2 * (outputBudget - reasoningRoom),
+      COMPACTION_PART_TOKENS,
     );
     if (space < 128) throw new Error("The summary prompt and output reserve do not fit this model's context limit");
+    // Whole paragraphs while they fit, so a part ends at a paragraph break rather than mid-sentence.
     const requests = lists.map((texts) =>
-      tokenBatches(tokenSlices(texts, space), space).map((batch) => batch.join("\n\n")),
+      tokenBatches(
+        tokenSlices(
+          texts.flatMap((text) => text.split("\n\n")),
+          space,
+        ),
+        space,
+      ).map((batch) => batch.join("\n\n")),
     );
     const total = requests.flat().length;
     const texts: string[] = [];
@@ -2481,7 +2497,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         const size = tokenSize(part);
         const target = Math.floor(size / 2);
         const macros = new Set(part.match(MACRO_TAG));
-        const system = instruction(target, macros.size > 0);
+        const system = instruction(words(part).length, macros.size > 0);
         const completionOptions = {
           model: resolved.model,
           ...resolveChatSummaryTemperatureOptions(resolved),

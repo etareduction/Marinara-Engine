@@ -159,6 +159,11 @@ export function resolveAdvancedMemoryPrompt<T extends { content: string }>(
   const result = messages.map((message) => ({ ...message }));
   const fallbackMessages: T[] = [];
   const recall = recalledScenePlacement(placements);
+  // Where the scene excerpt or recall starts inside its message, kept until the text around it is final. Both change
+  // every turn, so everything after it does too (see `ChatMessage.varyingSuffix`).
+  const varyingStart = `__MARINARA_ADVANCED_MEMORY_VARYING_${randomUUID()}__`;
+  const markVarying = (placement: AdvancedMemoryPlacement, text: string) =>
+    placement.markerType === "chat_summary" ? text : `${varyingStart}${text}`;
   for (const placement of placements) {
     const skippedRecall =
       (placement.markerType === "recalled_scenes" || placement.markerType === "recalled_messages") &&
@@ -182,22 +187,24 @@ export function resolveAdvancedMemoryPrompt<T extends { content: string }>(
       message.content = message.content.replace(pattern, (_match, indent: string | undefined) => {
         if (emitted) return "";
         emitted = true;
-        return rendered
-          .split("\n")
-          .map((line) => (line ? `${indent ?? ""}${line}` : ""))
-          .join("\n");
+        return markVarying(
+          placement,
+          rendered
+            .split("\n")
+            .map((line) => (line ? `${indent ?? ""}${line}` : ""))
+            .join("\n"),
+        );
       });
     }
     if (rendered && !emitted) {
       // Character scoping may remove an authored group; its memory still needs one safe placement.
-      const fallback = wrapContent(content, MEMORY_COMPONENTS[placement.markerType].name, placement.format);
       fallbackMessages.push({
         role: "system",
         contextKind: "prompt",
-        content: fallback,
-        // The scene excerpt and recall change every turn, and these messages join the end of the system prompt:
-        // marked, a cache breakpoint goes before them, and the system prompt above them stays cached.
-        ...(placement.markerType === "chat_summary" ? {} : { varyingSuffix: fallback }),
+        content: markVarying(
+          placement,
+          wrapContent(content, MEMORY_COMPONENTS[placement.markerType].name, placement.format),
+        ),
       } as unknown as T);
     }
   }
@@ -231,5 +238,13 @@ export function resolveAdvancedMemoryPrompt<T extends { content: string }>(
     }
   }
   pruneEmptyPromptWrappers(result);
+  // Wherever the preset or the prompt assembler put them (a preset without a slot gets the assembler's placeholder at
+  // the end of the system prompt), a cache breakpoint on their message goes before them, so the text above stays cached.
+  for (const message of result) {
+    const start = message.content.indexOf(varyingStart);
+    if (start < 0) continue;
+    message.content = message.content.split(varyingStart).join("");
+    (message as { varyingSuffix?: string }).varyingSuffix = message.content.slice(start);
+  }
   return result;
 }

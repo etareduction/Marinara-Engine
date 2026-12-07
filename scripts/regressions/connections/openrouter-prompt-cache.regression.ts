@@ -119,10 +119,10 @@ try {
       createAdvancedMemoryPlacement("chat_summary", "xml"),
       createAdvancedMemoryPlacement("current_scene_summary", "xml"),
     ];
-    const turn = async (excerpt: string, latest: string) => {
+    const turn = async (excerpt: string, latest: string, system = "Stable rules") => {
       const prompt = resolveAdvancedMemoryPrompt(
         [
-          { role: "system" as const, content: "Stable rules", contextKind: "prompt" as const },
+          { role: "system" as const, content: system, contextKind: "prompt" as const },
           { role: "user" as const, content: "u1", contextKind: "history" as const },
           { role: "assistant" as const, content: latest, contextKind: "history" as const },
         ],
@@ -148,6 +148,15 @@ try {
     assert.match(first[1].text, /The scene began at dusk\./u);
     assert.deepEqual(second[0], first[0], "the next turn's cached part is the same, so it is read from the cache");
     assert.match(second[1].text, /Then it rained/u);
+    // A preset with a Chat Summary slot but none for the excerpt: the prompt assembler puts the excerpt's placeholder at
+    // the end of the system prompt, and it is filled in place there.
+    const assembled = `Stable rules\n\n${placements[0]!.token}\n\n${placements[1]!.token}`;
+    const placed = await turn("The scene began at dusk.", "a1", assembled);
+    const placedNext = await turn("The scene began at dusk. Then it rained.", "a2", assembled);
+    assert.equal(placed.length, 2, "the placeholder's excerpt is sent as its own part too");
+    assert.match(placed[0].text, /Earlier evenings/u);
+    assert.doesNotMatch(placed[0].text, /dusk/u);
+    assert.deepEqual(placedNext[0], placed[0], "the cached part stays the same from turn to turn");
     // A suffix the text no longer ends with marks the whole text, as before.
     const changed = await send(
       [

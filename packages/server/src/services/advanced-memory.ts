@@ -39,6 +39,7 @@ import {
 import type { DB } from "../db/connection.js";
 import { and, eq } from "../db/file-query.js";
 import { advancedMemoryRecords } from "../db/schema/advanced-memory.js";
+import { getMemoryRecallQueryTimeoutMs } from "../config/runtime-config.js";
 import { debugJson, logger, logDebugOverride } from "../lib/logger.js";
 import { tryParseJsonRecord } from "../lib/json-repair.js";
 import { newId, now } from "../utils/id-generator.js";
@@ -5726,7 +5727,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
               record.embeddingSpaceId === vectorSpace,
           )
         ) {
-          const timeoutMs = 1500;
+          const timeoutMs = getMemoryRecallQueryTimeoutMs();
           const timeoutSignal = AbortSignal.timeout(timeoutMs);
           const embed = (texts: string[]) =>
             embedMemoryRecallTexts(texts, {

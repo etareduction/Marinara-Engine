@@ -45,6 +45,7 @@ const { createFileNativeDB } = await import("../../../packages/server/src/db/fil
 const { createChatsStorage } = await import("../../../packages/server/src/services/storage/chats.storage.js");
 const { createConnectionsStorage } = await import("../../../packages/server/src/services/storage/connections.storage.js");
 const { createAdvancedMemoryService } = await import("../../../packages/server/src/services/advanced-memory.js");
+const { getMemoryRecallQueryTimeoutMs } = await import("../../../packages/server/src/config/runtime-config.js");
 const {
   DEFAULT_ADVANCED_MEMORY_SETTINGS,
   normalizeAdvancedMemorySettings,
@@ -299,12 +300,18 @@ try {
   );
   assert(tight.receipt.estimatedTokensAfter <= tight.receipt.budgetTokens);
 
+  const queryTimeoutEnv = process.env.MEMORY_RECALL_QUERY_TIMEOUT_MS;
+  delete process.env.MEMORY_RECALL_QUERY_TIMEOUT_MS;
+  assert.equal(getMemoryRecallQueryTimeoutMs(), 5000, "a hosted query embedding gets 5 s by default");
+  process.env.MEMORY_RECALL_QUERY_TIMEOUT_MS = "600";
   stallQuery = true;
   const started = Date.now();
   const fallback = await memory.prepare({ ...input, messages: await chats.listMessages(chat.id) });
-  assert(Date.now() - started < 4000, "a stalled embedding provider cannot stall optional recall for minutes");
+  assert(Date.now() - started < 3000, "a stalled embedding provider stalls optional recall only for its time limit");
   assert(fallback.receipt.recalledSceneIds.length > 0, "bounded lexical recall survives a stalled embedding provider");
   stallQuery = false;
+  if (queryTimeoutEnv === undefined) delete process.env.MEMORY_RECALL_QUERY_TIMEOUT_MS;
+  else process.env.MEMORY_RECALL_QUERY_TIMEOUT_MS = queryTimeoutEnv;
 
   const savedScenes = (await memory.status(chat.id)).records.filter(
     (record) => record.kind === "scene" && record.content,

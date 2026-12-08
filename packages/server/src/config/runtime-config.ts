@@ -623,6 +623,15 @@ export function getEmbeddingRequestTimeoutMs() {
   return parsePositiveIntEnv(process.env.EMBEDDING_TIMEOUT_MS, 300_000, MAX_TIMEOUT_MS);
 }
 
+/**
+ * Time for the query embedding Advanced Memory recall makes before each reply. Past it, recall ranks memories by
+ * text matching alone. A hosted embedding model often takes over a second, so 5 s by default; at most 60 s, since
+ * the reply waits. Read per request so .env hot reloads apply.
+ */
+export function getMemoryRecallQueryTimeoutMs() {
+  return parsePositiveIntEnv(process.env.MEMORY_RECALL_QUERY_TIMEOUT_MS, 5_000, 60_000);
+}
+
 /** Main-chat provider timeout. Read per request so .env hot reloads apply without a restart. */
 export function getChatGenerationTimeoutMs() {
   return readChatGenerationTimeoutMs();

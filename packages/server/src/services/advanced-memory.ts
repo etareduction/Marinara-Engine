@@ -5851,12 +5851,18 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       const { scene, sceneSource, textMatches } = plan;
       const text = recalledSceneText(scene);
       // The model's best message centres the excerpt and its other picks widen it up to Maximum.
-      // Text matching centres it when the model judged none suitable.
+      // When it judged the scene's messages and chose none, the summary stands alone: the text
+      // matches it turned down would only quote unrelated lines. Text matching centres an excerpt
+      // only for a scene whose messages the model never answered for.
       const picks = sceneSource
         .map((message, index) => ({ index, score: scores?.get(message.id) ?? -1 }))
         .filter((item) => threshold !== null && item.score >= threshold)
         .sort((left, right) => right.score - left.score);
-      const matched = picks[0] ?? textMatches[0];
+      const rejected =
+        threshold !== null &&
+        !picks.length &&
+        sceneSource.some((message) => typeof scores?.get(message.id) === "number");
+      const matched = rejected ? undefined : (picks[0] ?? textMatches[0]);
       let [first, last] = [matched?.index ?? 0, matched?.index ?? 0];
       for (const { index } of picks)
         if (Math.max(last, index) - Math.min(first, index) < maxMessages)
@@ -5875,6 +5881,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         ...plan,
         text,
         summaryTokens: tokenSize(text),
+        rejected,
         chosen: picks[0],
         center: matched ? indexes.get(sceneSource[matched.index]!.id)! : 0,
         wanted: sceneSource.slice(from, from + count),
@@ -5900,7 +5907,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       recalledTokens -= fit.cost;
       fitExcerpt(fit, Infinity);
     }
-    for (const { scene, excerptRecords, sceneSource, text, chosen, wanted, excerpt } of excerptFits) {
+    for (const { scene, excerptRecords, sceneSource, text, rejected, chosen, wanted, excerpt } of excerptFits) {
       // Its messages show as selected below the threshold, so say text matching chose them.
       if (excerpt.length && scores && !chosen && !receipt.reasons.includes("decision-excerpt-fallback"))
         receipt.reasons.push("decision-excerpt-fallback");
@@ -5910,9 +5917,11 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
           ? null
           : !sceneSource.length
             ? "excerpt-no-source"
-            : wanted.length
-              ? "excerpt-no-room"
-              : null;
+            : rejected
+              ? "excerpt-rejected"
+              : wanted.length
+                ? "excerpt-no-room"
+                : null;
       if (missing && !receipt.reasons.includes(missing)) receipt.reasons.push(missing);
       for (const message of excerpt) excerptIds.add(message.id);
       sceneTexts.push({

@@ -337,6 +337,7 @@ Details that most readers do not need. Settings above work without reading this.
 - Swipes reuse the earliest compatible saved memory from that reply. A swipe recalls again when an earlier scene its character could recall was saved, edited, turned on or off since. Continuing a reply keeps the memory it began with. Changes to history, access settings, summaries or memories invalidate saved snapshots.
 - Editing, swiping, hiding or deleting source messages causes affected memory to be checked again before use. Historical regeneration uses only sources before the target.
 - The memory receipt shows the estimated context size, selected boundary and recalled sources. When nothing was recalled, it says whether no earlier scenes existed, no room was left, or nothing was relevant. Prompt preview uses prepared memory and starts no model calls. The final prompt inspector shows what went to the model.
+- When the **World State** agent tracked them, each recalled scene and excerpt shows the date, time and place of its messages, so the model doesn't mistake a past room for the present one. An excerpt with none of its own shows the nearest one in its scene. Only states kept by sending your next message are used, and hidden tracker fields are left out.
 - When a recalled scene has no excerpt, the receipt says why: no room after the summaries, none of its messages can be quoted, or the Decision model judged its messages and chose none. Text matching picks an excerpt only for a scene whose messages the model did not answer for.
 
 ### Access memories for this chat

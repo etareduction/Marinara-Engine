@@ -695,6 +695,38 @@ try {
   assert(exactRecall.recalledScenes?.includes("story timeframe: Spring 14 → The following morning"));
   assert(exactRecall.recalledScenes.includes("story timeframe: The following morning"));
   assert(exactRecall.recalledScenes.includes("Excerpt:\nMessages #25–#27"));
+  // A recalled scene and its excerpt say when and where they happened, from the committed tracker state. The
+  // excerpt has none of its own, so it shows the nearest earlier one in its scene, with that message's number.
+  assert(
+    exactRecall.recalledScenes.includes(
+      "Messages #1–#40; story timeframe: Spring 14 → The following morning.\nTracked time and place: Spring 14, Noon, Committed Map Room (#6).\n",
+    ),
+    "the scene shows its tracked time and place",
+  );
+  assert(
+    exactRecall.recalledScenes.includes(
+      "Messages #25–#27; story timeframe: The following morning.\nTracked time and place: Spring 14, Noon, Committed Map Room (#6).\n",
+    ),
+    "the excerpt shows the nearest tracked time and place in its scene",
+  );
+  assert(exactRecall.recalledScenes.includes("A tracked time and place says when and where"));
+  assert(!exactRecall.recalledScenes.includes("UNCOMMITTED_FORBIDDEN"), "uncommitted tracker state stays out");
+  // With its own tracked states on the same day in the same place, the excerpt names them once, with the times.
+  await gameStates.create({ ...trackerBase, messageId: recallSource[24]!.id, time: "Noon" });
+  await gameStates.create({ ...trackerBase, messageId: recallSource[26]!.id, time: "Dusk" });
+  const spanned = await memory.prepare({
+    chatId: recallChat.id,
+    messages: recallSource,
+    audienceCharacterIds: [],
+    budgetTokens: 1800,
+    readOnly: true,
+  });
+  assert(
+    spanned.recalledScenes?.includes(
+      "Messages #25–#27; story timeframe: The following morning.\nTracked time and place: Spring 14, Noon → Dusk, Committed Map Room (#25–#27).\n",
+    ),
+    "one day and place show once, with the time span",
+  );
   const { estimateChatSummaryTokens } = await import("../../../packages/shared/src/index.ts");
   assert(
     estimateChatSummaryTokens(exactRecall.chatSummary ?? "") <= 256,

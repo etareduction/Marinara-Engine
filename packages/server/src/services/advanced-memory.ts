@@ -5907,12 +5907,15 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         hasSceneTimelineCorrection(scene),
       )}`;
     // Reserve all selected scene summaries, then their recollections, before spending any room on excerpts.
+    // An excerpt the Decision model picks can later take back the room of the scenes ranked below its own.
+    const sceneCosts = new Map<string, number>();
     for (const sceneId of sceneOrder) {
       if (selectedScenes.size >= ctx.settings.retrieveMaxScenes) break;
       const scene = recalledSceneRecords.get(sceneId)!;
       const text = recalledSceneText(scene);
       if (recalledTokens + tokenSize(text) > recallBudget) continue;
       recalledTokens += tokenSize(text);
+      sceneCosts.set(scene.sceneId, tokenSize(text));
       selectedScenes.add(scene.sceneId);
     }
     // Best scene first; a recollection that doesn't fit is left out whole, never cut.
@@ -5922,10 +5925,14 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         const cost = tokenSize(`\n${item.line}`);
         if (recalledTokens + cost > recallBudget) continue;
         recalledTokens += cost;
+        sceneCosts.set(sceneId, sceneCosts.get(sceneId)! + cost);
         kept.push(item);
       }
       keptRecollections.set(sceneId, kept);
     }
+    const rankedScenes = [...selectedScenes];
+    const roomBelow = (sceneId: string) =>
+      rankedScenes.slice(rankedScenes.indexOf(sceneId) + 1).reduce((sum, id) => sum + sceneCosts.get(id)!, 0);
     const sceneSources = [...selectedScenes].map((sceneId) => {
       const scene = recalledSceneRecords.get(sceneId)!;
       const excerptRecords = candidates.filter((item) => item.kind === "excerpt" && item.sceneId === sceneId);
@@ -5965,13 +5972,14 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     const judgedPlans = excerptPlans.filter((plan) => plan.sceneSource.length);
     if (decisionThreshold !== null && ctx.settings.retrieveMaxMessages > 0 && judgedPlans.length) {
       // An excerpt always keeps its centre, one of its scene's shortlisted messages. A scene where not one
-      // of them fits on its own in the room the summaries left can get no excerpt, so the model does not
-      // judge its messages, and is not asked at all when no scene is left (#7269).
+      // of them fits on its own, even in the room of the scenes ranked below it, can get no excerpt, so the
+      // model does not judge its messages, and is not asked at all when no scene is left (#7269).
       const judged = judgedPlans.flatMap(({ scene, sceneSource, textMatches }) => {
         const shortlisted = new Set(textMatches.slice(0, MEMORY_DECISION_MESSAGES_PER_SCENE).map(({ index }) => index));
         const text = recalledSceneText(scene);
+        const below = roomBelow(scene.sceneId);
         const fits = (message: AdvancedMemoryMessage) =>
-          recalledTokens + tokenSize(text + excerptText(scene, [message])) - tokenSize(text) <= recallBudget;
+          recalledTokens - below + tokenSize(text + excerptText(scene, [message])) - tokenSize(text) <= recallBudget;
         const messages = sceneSource.filter((_, index) => shortlisted.has(index));
         return messages.some(fits) ? messages : [];
       });
@@ -6056,13 +6064,36 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       fit.cost = fit.excerpt.length ? cost() : 0;
       recalledTokens += fit.cost;
     };
-    // Every recalled scene gets its shortest excerpt before any excerpt grows, best scene first.
-    for (const fit of excerptFits) fitExcerpt(fit, Math.max(minMessages, 1));
-    for (const fit of excerptFits) {
+    // Every recalled scene gets its shortest excerpt before any excerpt grows, best scene first. Messages the
+    // model picked outrank the summaries of the scenes it ranked lower: when their excerpt fits no other way,
+    // those scenes leave the recall, the lowest first, and the reply gets the lines the model asked for. Otherwise
+    // a few long summaries can crowd out the very lines that made the best scene relevant. Text-matched
+    // excerpts never displace a scene.
+    const displaced = new Set<string>();
+    for (const [rank, fit] of excerptFits.entries()) {
+      if (displaced.has(fit.scene.sceneId)) continue;
+      fitExcerpt(fit, Math.max(minMessages, 1));
+      if (fit.excerpt.length || !fit.chosen || !fit.wanted.length) continue;
+      const freed: string[] = [];
+      for (const { scene } of excerptFits.slice(rank + 1).reverse()) {
+        if (displaced.has(scene.sceneId)) continue;
+        freed.push(scene.sceneId);
+        recalledTokens -= sceneCosts.get(scene.sceneId)!;
+        fitExcerpt(fit, Math.max(minMessages, 1));
+        if (fit.excerpt.length) break;
+      }
+      // Without room even then, the scenes below keep their place.
+      if (fit.excerpt.length) for (const sceneId of freed) displaced.add(sceneId);
+      else for (const sceneId of freed) recalledTokens += sceneCosts.get(sceneId)!;
+    }
+    for (const sceneId of displaced) selectedScenes.delete(sceneId);
+    if (displaced.size) receipt.reasons.push("excerpt-displaced-scenes");
+    const keptFits = excerptFits.filter((fit) => !displaced.has(fit.scene.sceneId));
+    for (const fit of keptFits) {
       recalledTokens -= fit.cost;
       fitExcerpt(fit, Infinity);
     }
-    for (const { scene, excerptRecords, sceneSource, text, rejected, chosen, wanted, excerpt } of excerptFits) {
+    for (const { scene, excerptRecords, sceneSource, text, rejected, chosen, wanted, excerpt } of keptFits) {
       // Its messages show as selected below the threshold, so say text matching chose them.
       if (excerpt.length && scores && !chosen && !receipt.reasons.includes("decision-excerpt-fallback"))
         receipt.reasons.push("decision-excerpt-fallback");

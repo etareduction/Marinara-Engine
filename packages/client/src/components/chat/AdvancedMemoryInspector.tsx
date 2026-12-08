@@ -28,6 +28,7 @@ export const reasonKeys: Record<string, string> = {
   "decision-recall-partial": "chat.advancedMemory.reason.decisionRecallPartial",
   "decision-recall-preview": "chat.advancedMemory.reason.decisionRecallPreview",
   "decision-excerpt-fallback": "chat.advancedMemory.reason.decisionExcerptFallback",
+  "excerpt-displaced-scenes": "chat.advancedMemory.reason.excerptDisplacedScenes",
   "excerpt-no-room": "chat.advancedMemory.reason.excerptNoRoom",
   "excerpt-no-source": "chat.advancedMemory.reason.excerptNoSource",
   "excerpt-rejected": "chat.advancedMemory.reason.excerptRejected",

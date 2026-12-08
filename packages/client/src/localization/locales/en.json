@@ -629,6 +629,7 @@
   "chat.advancedMemory.reason.decisionRecallPreview": "This preview uses ordinary recall without calling the Decision model. A new reply may select different memories.",
   "chat.advancedMemory.reason.excerptNoRoom": "Some recalled scenes have no message excerpt because not enough memory space was left. A higher Summary and recall budget can make room.",
   "chat.advancedMemory.reason.excerptNoSource": "Some recalled scenes have no message excerpt because none of their messages can be quoted.",
+  "chat.advancedMemory.reason.excerptRejected": "Some recalled scenes have no message excerpt because the Decision model found none of their messages useful for this reply.",
   "chat.advancedMemory.reason.noRecallBudget": "Nothing was recalled because this request had no room left for memories.",
   "chat.advancedMemory.reason.noRecallCandidates": "Nothing was recalled because no earlier scenes were available to recall.",
   "chat.advancedMemory.reason.noRelevantRecall": "No relevant earlier scenes or messages were recalled.",

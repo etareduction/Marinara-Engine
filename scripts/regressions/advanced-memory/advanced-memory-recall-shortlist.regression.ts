@@ -21,6 +21,7 @@ const messageIds = new Set<string>();
 let failRecall = false;
 let slowRecall = false;
 let rejectMessages = false;
+let failMessages = false;
 const provider = createServer(async (request, response) => {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -31,7 +32,7 @@ const provider = createServer(async (request, response) => {
     if (memories) {
       recallRequests.push(memories);
       if (slowRecall) await delay(PASS_DELAY_MS);
-      if (failRecall) {
+      if (failRecall || (failMessages && memories.every(({ id }) => messageIds.has(id)))) {
         response.statusCode = 500;
         response.end("{}");
         return;
@@ -245,11 +246,23 @@ try {
   assert(!failed.receipt.recalledSceneIds.includes(catInnScene!), "the name Shiro outranks the word cat");
   assert.deepEqual([...failed.receipt.recalledMessageIds].sort(), [...shiroMessages].sort());
 
-  // When the model accepts a scene but none of its messages, text matching still centres the excerpt,
-  // and the receipt says so because those messages show as selected below the threshold.
+  // When the model accepts a scene but none of its messages, the scene is recalled without an excerpt
+  // instead of quoting text matches the model turned down, and the receipt says why.
   rejectMessages = true;
-  const textCentred = await memory.prepare(input);
+  const rejected = await memory.prepare(input);
   rejectMessages = false;
+  assert.equal(recallRequests.splice(0).length, 2);
+  assert.deepEqual(rejected.receipt.reasons, ["decision-recall", "excerpt-rejected"]);
+  assert.equal(rejected.receipt.decisionRecall?.fallback, false);
+  assert.deepEqual(rejected.receipt.decisionRecall?.notes, ["excerpt-rejected"]);
+  assert.deepEqual([...rejected.receipt.recalledSceneIds].sort(), [...shiroScenes].sort());
+  assert.deepEqual(rejected.receipt.recalledMessageIds, [], "no excerpt quotes messages the model turned down");
+  assert(!rejected.recalledScenes?.includes("Excerpt:"), "the recalled scenes carry their summaries alone");
+
+  // When the message pass fails, text matching still centres the excerpts, and the receipt says so.
+  failMessages = true;
+  const textCentred = await memory.prepare(input);
+  failMessages = false;
   assert.equal(recallRequests.splice(0).length, 2);
   assert.deepEqual(textCentred.receipt.reasons, ["decision-recall", "decision-excerpt-fallback"]);
   assert.equal(textCentred.receipt.decisionRecall?.fallback, true);

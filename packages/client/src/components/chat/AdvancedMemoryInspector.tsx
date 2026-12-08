@@ -30,6 +30,7 @@ export const reasonKeys: Record<string, string> = {
   "decision-excerpt-fallback": "chat.advancedMemory.reason.decisionExcerptFallback",
   "excerpt-no-room": "chat.advancedMemory.reason.excerptNoRoom",
   "excerpt-no-source": "chat.advancedMemory.reason.excerptNoSource",
+  "excerpt-rejected": "chat.advancedMemory.reason.excerptRejected",
   "preparation-needed": "chat.advancedMemory.reason.preparationNeeded",
   "unverified-summary-omitted": "chat.advancedMemory.reason.unverifiedSummaryOmitted",
   "scene-boundary-rollover": "chat.advancedMemory.reason.sceneBoundaryRollover",

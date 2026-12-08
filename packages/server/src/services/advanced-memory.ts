@@ -5649,6 +5649,70 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       if (!sceneRelevance.has(record.sceneId)) sceneRelevance.set(record.sceneId, score);
     let sceneOrder = [...sceneRelevance].filter(([, score]) => score >= 0.12).map(([sceneId]) => sceneId);
     const conversation = logMessages(ctx, visible.slice(windowStart));
+    // The World State tracker's date, time and place for the messages of the scenes recall may show, so each
+    // recalled scene and excerpt says when and where it happened, to the Decision model that picks them and to
+    // the reply. Without them a past room reads as the present one, and the model carries its objects over: a
+    // bedroom with no city looks like the one the characters are in.
+    const tracked = new Map<string, { date: string; time: string; location: string }>();
+    const looked = new Set<string>();
+    const trackStates = async (ids: string[]) => {
+      const missing = [...new Set(ids)].filter((id) => !looked.has(id));
+      if (!missing.length) return;
+      for (const id of missing) looked.add(id);
+      const rows = await gameStates.getCommittedForMessages(
+        ctx.chatId,
+        missing.map((id) => fullById.get(id) ?? id),
+      );
+      for (const [id, row] of rows) {
+        const hidden = parseTrackerHiddenFields(row.hiddenTrackerFields);
+        // Longer than a scene-detection hint: a place often ends with its city.
+        const [date, time, location] = (["date", "time", "location"] as const).map((field) =>
+          isTrackerFieldHidden(hidden, worldTrackerLockKey(field)) ? "" : (row[field] ?? "").trim().slice(0, 160),
+        ) as [string, string, string];
+        if (date || time || location) tracked.set(id, { date, time, location });
+      }
+    };
+    const seenIds = new Map<string, string[]>();
+    const seenIdsOf = (sceneId: string) => {
+      let ids = seenIds.get(sceneId);
+      if (!ids) {
+        ids = recalledSceneRecords.get(sceneId)!.messageIds.filter((id) => sceneSourceIds.get(sceneId)!.has(id));
+        seenIds.set(sceneId, ids);
+      }
+      return ids;
+    };
+    // The tracked state at the first and last of these messages that have one. An excerpt with none of its own
+    // takes the nearest one in its scene, before it if there is one; the message number says where it is from.
+    const trackedText = (ids: string[], scene?: string[]) => {
+      let found = ids.filter((id) => tracked.has(id));
+      if (!found.length && scene) {
+        const start = scene.indexOf(ids[0]!);
+        const near =
+          scene
+            .slice(0, Math.max(start, 0))
+            .reverse()
+            .find((id) => tracked.has(id)) ?? scene.slice(Math.max(start, 0)).find((id) => tracked.has(id));
+        found = near ? [near] : [];
+      }
+      if (!found.length) return "";
+      const [firstId, lastId] = [found[0]!, found.at(-1)!];
+      const [first, last] = [tracked.get(firstId)!, tracked.get(lastId)!];
+      const number = (id: string) => `#${indexes.get(id)! + 1}`;
+      const state = (...parts: string[]) => parts.filter(Boolean).join(", ");
+      const [from, to] = [state(first.date, first.time, first.location), state(last.date, last.time, last.location)];
+      // The same day and place say so once, with the time span.
+      return from === to
+        ? `${from} (${number(firstId)})`
+        : first.date === last.date && first.location === last.location && first.time && last.time
+          ? `${state(first.date, `${first.time} → ${last.time}`, first.location)} (${number(firstId)}–${number(lastId)})`
+          : `${from} (${number(firstId)}) → ${to} (${number(lastId)})`;
+    };
+    const trackedLine = (ids: string[], scene?: string[]) => {
+      const text = trackedText(ids, scene);
+      return text ? `Tracked time and place: ${text}.\n` : "";
+    };
+    // Where and when the Decision model is told the conversation is: the newest tracked state of the present history.
+    let currentTimeAndPlace = "";
     // Set only when the scene pass answered; the message pass runs only after it.
     let decisionThreshold: number | null = null;
     // Both passes share one total limit, and each has its own within it. Preparing again for the same reply keeps
@@ -5684,6 +5748,9 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
           (sceneId) => chronological[chronological.indexOf(sceneId) + 1],
           Math.max(MEMORY_DECISION_BATCH_SIZE, ctx.settings.retrieveMaxScenes),
         ).map((sceneId) => recalledSceneRecords.get(sceneId)!);
+        await trackStates([...shortlist.flatMap((scene) => seenIdsOf(scene.sceneId)), ...live.map(({ id }) => id)]);
+        const present = [...live].reverse().find((message) => tracked.has(message.id));
+        currentTimeAndPlace = present ? trackedText([present.id]) : "";
         let sceneScores: Map<string, number | null> | null = null;
         const clock = passClock();
         try {
@@ -5696,11 +5763,13 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
               shortlist.map((scene) => ({
                 id: scene.id,
                 text: `${decisionSceneLine(scene)}\n${renderedRecaps.get(scene.sceneId)!}`,
+                timeAndPlace: trackedText(seenIdsOf(scene.sceneId)),
                 kind: "scene" as const,
               })),
               input.signal,
               recallDiagnostics,
               clock,
+              currentTimeAndPlace,
             );
             if (sceneScores) decisionThreshold = backend.calibration.defaultThreshold;
           }
@@ -5726,59 +5795,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         }
       }
     }
-    // The World State tracker's date, time and place for the messages of the scenes recall may show, so each
-    // recalled scene and excerpt says when and where it happened. Without them a past room reads as the present
-    // one, and the model carries its objects over: a bedroom with no city looks like the one the characters are in.
-    const seenIds = new Map(
-      sceneOrder.map((sceneId) => [
-        sceneId,
-        recalledSceneRecords.get(sceneId)!.messageIds.filter((id) => sceneSourceIds.get(sceneId)!.has(id)),
-      ]),
-    );
-    const trackedIds = [...new Set([...seenIds.values()].flat())];
-    const trackedRows = trackedIds.length
-      ? await gameStates.getCommittedForMessages(
-          ctx.chatId,
-          trackedIds.map((id) => fullById.get(id) ?? id),
-        )
-      : new Map<string, never>();
-    const tracked = new Map<string, { date: string; time: string; location: string }>();
-    for (const [id, row] of trackedRows) {
-      const hidden = parseTrackerHiddenFields(row.hiddenTrackerFields);
-      // Longer than a scene-detection hint: a place often ends with its city.
-      const [date, time, location] = (["date", "time", "location"] as const).map((field) =>
-        isTrackerFieldHidden(hidden, worldTrackerLockKey(field)) ? "" : (row[field] ?? "").trim().slice(0, 160),
-      ) as [string, string, string];
-      if (date || time || location) tracked.set(id, { date, time, location });
-    }
-    // The tracked state at the first and last of these messages that have one. An excerpt with none of its own
-    // takes the nearest one in its scene, before it if there is one; the message number says where it is from.
-    const trackedLine = (ids: string[], scene?: string[]) => {
-      let found = ids.filter((id) => tracked.has(id));
-      if (!found.length && scene) {
-        const start = scene.indexOf(ids[0]!);
-        const near =
-          scene
-            .slice(0, Math.max(start, 0))
-            .reverse()
-            .find((id) => tracked.has(id)) ?? scene.slice(Math.max(start, 0)).find((id) => tracked.has(id));
-        found = near ? [near] : [];
-      }
-      if (!found.length) return "";
-      const [firstId, lastId] = [found[0]!, found.at(-1)!];
-      const [first, last] = [tracked.get(firstId)!, tracked.get(lastId)!];
-      const number = (id: string) => `#${indexes.get(id)! + 1}`;
-      const state = (...parts: string[]) => parts.filter(Boolean).join(", ");
-      const [from, to] = [state(first.date, first.time, first.location), state(last.date, last.time, last.location)];
-      // The same day and place say so once, with the time span.
-      const text =
-        from === to
-          ? `${from} (${number(firstId)})`
-          : first.date === last.date && first.location === last.location && first.time && last.time
-            ? `${state(first.date, `${first.time} → ${last.time}`, first.location)} (${number(firstId)}–${number(lastId)})`
-            : `${from} (${number(firstId)}) → ${to} (${number(lastId)})`;
-      return `Tracked time and place: ${text}.\n`;
-    };
+    await trackStates(sceneOrder.flatMap(seenIdsOf));
     const sceneTexts: Array<{ index: number; text: string }> = [];
     const excerptIds = new Set<string>();
     const selectedScenes = new Set<string>();
@@ -5787,7 +5804,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
       "Included below are recalled memories of scenes from the past chat history, together with small message excerpts from them. " +
       `Present message range in the context is: ${live.length ? `#${indexes.get(live[0]!.id)! + 1}–#${indexes.get(live.at(-1)!.id)! + 1}` : "none"}, ` +
       `with the last user message being ${lastUser ? `#${indexes.get(lastUser.id)! + 1}` : "none"}.` +
-      (tracked.size
+      (sceneOrder.some((sceneId) => seenIdsOf(sceneId).some((id) => tracked.has(id)))
         ? " A tracked time and place says when and where a recalled scene or excerpt happened. What it describes belongs there, not to the present scene."
         : "");
     const recallBudget = optionalMemoryBudget - tokenSize(recallIntroduction);
@@ -5798,7 +5815,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         `${sceneHeading(scene)}\n${renderMemoryRecord(
           scene,
           indexes,
-          `${trackedLine(seenIds.get(scene.sceneId) ?? [])}${renderedRecaps.get(scene.sceneId) ?? scene.content}`,
+          `${trackedLine(seenIdsOf(scene.sceneId))}${renderedRecaps.get(scene.sceneId) ?? scene.content}`,
         )}`,
         ...(keptRecollections.get(scene.sceneId) ?? []).map((item) => item.line),
       ].join("\n");
@@ -5808,7 +5825,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         messages.map((message) => message.id),
         `${trackedLine(
           messages.map((message) => message.id),
-          seenIds.get(scene.sceneId),
+          seenIdsOf(scene.sceneId),
         )}${messages.map((message) => messageText(ctx, message, indexes.get(message.id)!)).join("\n")}`,
         hasSceneTimelineCorrection(scene) ? scene.timeline : (sourceTimeline(messages) ?? scene.timeline),
         false,
@@ -5889,7 +5906,7 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
         const fits = (message: AdvancedMemoryMessage) =>
           recalledTokens - below + tokenSize(text + excerptText(scene, [message])) - tokenSize(text) <= recallBudget;
         const messages = sceneSource.filter((_, index) => shortlisted.has(index));
-        return messages.some(fits) ? messages : [];
+        return messages.some(fits) ? messages.map((message) => ({ message, scene })) : [];
       });
       if (judged.length) {
         const clock = passClock();
@@ -5901,10 +5918,15 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
               backend,
               conversation,
               responders,
-              judged.map((message) => ({ id: message.id, text: messageText(ctx, message, indexes.get(message.id)!) })),
+              judged.map(({ message, scene }) => ({
+                id: message.id,
+                text: messageText(ctx, message, indexes.get(message.id)!),
+                timeAndPlace: trackedText([message.id], seenIdsOf(scene.sceneId)),
+              })),
               input.signal,
               recallDiagnostics,
               clock,
+              currentTimeAndPlace,
             );
         } catch (error) {
           abortIfNeeded(input.signal);

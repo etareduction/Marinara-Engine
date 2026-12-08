@@ -384,6 +384,62 @@ try {
   assert.deepEqual(unpicked.receipt.recalledMessageIds, []);
   assert(!unpicked.receipt.reasons.includes("excerpt-displaced-scenes"));
   assert(unpicked.receipt.reasons.includes("excerpt-no-room"));
+  // Without the World State tracker the Decision model is asked as before. With its kept states, both passes
+  // tell it when and where each scene and message happened, and where the conversation is now.
+  assert(!requests.some((request) => JSON.stringify(request.body).includes("imeAndPlace")));
+  const { createGameStateStorage } =
+    await import("../../../packages/server/src/services/storage/game-state.storage.js");
+  const gameStates = createGameStateStorage(db);
+  const placedSource = await chats.listMessages(sized.id);
+  const dockOath = placedSource.findIndex((message) =>
+    message.content.startsWith("TARGET_SCENE Cobalt refuge is sworn at the dock"),
+  );
+  const tracker = {
+    chatId: sized.id,
+    swipeIndex: 0,
+    weather: null,
+    temperature: null,
+    presentCharacters: [],
+    recentEvents: [],
+    playerStats: null,
+    personaStats: null,
+    committed: true,
+  };
+  await gameStates.create({
+    ...tracker,
+    messageId: placedSource[dockOath]!.id,
+    date: "Day 1",
+    time: "Dawn",
+    location: "Harbour dock",
+  });
+  await gameStates.create({
+    ...tracker,
+    messageId: placedSource.at(-1)!.id,
+    date: "Day 9",
+    time: "Night",
+    location: "Inland inn",
+  });
+  const placedRequests = requests.length;
+  await memory.prepare({ ...sizedInput, messages: placedSource });
+  const asked = requests
+    .slice(placedRequests)
+    .filter((request) => request.kind === "decision" && request.body.state.memories);
+  assert.equal(asked.length, 2, "both passes ask");
+  const dockPlace = `Day 1, Dawn, Harbour dock (#${dockOath + 1})`;
+  for (const request of asked) {
+    assert.equal(request.body.state.currentTimeAndPlace, `Day 9, Night, Inland inn (#${placedSource.length})`);
+    const places = request.body.state.memories.map((item: { timeAndPlace?: string }) => item.timeAndPlace);
+    assert(places.includes(dockPlace), "the dock's memories say where they happened");
+    assert(places.includes(undefined), "the bridge has no tracked state and no place");
+    for (const question of Object.values(request.body.questions) as Array<{ instructions: string }>)
+      assert.match(question.instructions, /A memory's timeAndPlace says when and where it happened/);
+  }
+  // A dock message without its own state takes the nearest one in its scene.
+  const dockReply = placedSource[dockOath + 1]!.id;
+  assert.equal(
+    asked[1]!.body.state.memories.find((item: { id: string }) => item.id === dockReply)?.timeAndPlace,
+    dockPlace,
+  );
 
   // When not one shortlisted message fits the room the summaries leave, even with the lower scene's room,
   // no excerpt can be recalled, so the Decision model is not asked to pick messages and no scene makes way (#7269).

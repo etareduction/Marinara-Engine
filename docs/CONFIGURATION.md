@@ -136,6 +136,7 @@ Values are in milliseconds unless the name says otherwise. Invalid, zero, negati
 | `AGENT_CALL_TIMEOUT_MS` | `300000` (5 min) | Longest silence before or during one agent model call, including downloadable agents. Incoming data renews it. Range `10000`-`3600000`. The Illustrator keeps at least its built-in 30-minute idle budget. |
 | `GAME_DYNAMIC_IMAGE_PROMPT_TIMEOUT_MS` | `45000` (45 s) | Total time cap for the model call that turns a Game scene into an image prompt. Range `10000`-`3600000`. |
 | `EMBEDDING_TIMEOUT_MS` | `300000` (5 min) | Time for one embedding request. |
+| `MEMORY_RECALL_QUERY_TIMEOUT_MS` | `5000` (5 s) | Time for the query embedding Advanced Memory recall makes before each reply. Past it, recall ranks memories by text matching alone. Range `1`-`60000`. Raise it when a hosted embedding model often answers slowly. |
 | `IMAGE_GEN_TIMEOUT_MS` | `1800000` (30 min) | Time for one image generation request. |
 | `IMAGE_GEN_MAX_RESPONSE_BYTES` | `31457280` (30 MiB) | Largest image response accepted. Raise it when local ComfyUI embeds large metadata. |
 | `VIDEO_GEN_TIMEOUT_MS` | `1800000` (30 min) | Time for one scene video request, including ComfyUI video workflows. |

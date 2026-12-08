@@ -357,14 +357,36 @@ try {
     await memory.updateRecord(sized.id, record.id, {
       content: `TARGET_SCENE: The old oath concerned Cobalt refuge.${padding}`,
     });
+  // Two long summaries leave no room for an excerpt. The messages the model picked from the better scene
+  // outrank the lower scene's summary, so that scene leaves the recall to make room for them.
   const full = await memory.prepare(sizedInput);
-  assert.equal(full.receipt.recalledSceneIds.length, 2, "summaries keep their room before excerpts");
-  assert.deepEqual(full.receipt.recalledMessageIds, [], "long summaries leave no room for an excerpt");
-  assert(full.receipt.reasons.includes("excerpt-no-room"), "the receipt says why the excerpts are missing");
-  assert.deepEqual(full.receipt.decisionRecall?.notes, ["excerpt-no-room"]);
+  assert.equal(full.receipt.recalledSceneIds.length, 1, "the lower-ranked scene makes room");
+  const quoted = sizedSource.filter((message) => full.receipt.recalledMessageIds.includes(message.id));
+  assert(quoted.length && quoted.every((message) => picked.includes(message.id)), "the picked lines are quoted");
+  assert.equal(new Set(quoted.map((message) => /dock|bridge/.exec(message.content)![0])).size, 1);
+  assert(full.receipt.reasons.includes("excerpt-displaced-scenes"), "the receipt says a scene made room");
+  assert(!full.receipt.reasons.includes("excerpt-no-room"));
+  assert.deepEqual(full.receipt.decisionRecall?.notes, ["excerpt-displaced-scenes"]);
+  assert.equal(
+    full.receipt.decisionRecall!.results.filter((row) => row.kind === "scene" && row.selected).length,
+    1,
+    "Decision diagnostics do not mark the displaced scene as recalled",
+  );
+  assert.match(full.recalledScenes!, /Excerpt:/);
+  // When the message pass fails, text matching chooses the excerpts, and those never displace a scene. Asked
+  // about the oath, text matching centres on the same long lines the model picked above.
+  await chats.createMessagesBatch(sized.id, [{ role: "user", content: "Do you remember the Cobalt refuge oath?" }]);
+  beforeAnswer = () => (partial = true);
+  const unpicked = await memory.prepare({ ...sizedInput, messages: await chats.listMessages(sized.id) });
+  partial = false;
+  assert(unpicked.receipt.reasons.includes("decision-excerpt-fallback"), "the message pass failed");
+  assert.equal(unpicked.receipt.recalledSceneIds.length, 2, "both summaries keep their room");
+  assert.deepEqual(unpicked.receipt.recalledMessageIds, []);
+  assert(!unpicked.receipt.reasons.includes("excerpt-displaced-scenes"));
+  assert(unpicked.receipt.reasons.includes("excerpt-no-room"));
 
-  // When not one shortlisted message fits the room the summaries leave, no excerpt can be recalled,
-  // so the Decision model is not asked to pick messages (#7269).
+  // When not one shortlisted message fits the room the summaries leave, even with the lower scene's room,
+  // no excerpt can be recalled, so the Decision model is not asked to pick messages and no scene makes way (#7269).
   const crowded = await chats.create({
     name: "Decision excerpts without room",
     mode: "roleplay",
@@ -384,11 +406,14 @@ try {
   });
   await chats.createMessagesBatch(crowded.id, [
     ...["dock", "bridge"].flatMap((place) => [
-      { role: "user" as const, content: `SCENE_CHANGE TARGET_SCENE Cobalt refuge is sworn at the ${place}.${padding}` },
+      {
+        role: "user" as const,
+        content: `SCENE_CHANGE TARGET_SCENE Cobalt refuge is sworn at the ${place}.${padding.repeat(4)}`,
+      },
       {
         role: "assistant" as const,
         characterId: "reader",
-        content: `Cobalt refuge, I repeat at the ${place}.${padding}`,
+        content: `Cobalt refuge, I repeat at the ${place}.${padding.repeat(4)}`,
       },
     ]),
     { role: "user", content: "SCENE_CHANGE You remember, don't you?", extra: { isConversationStart: true } },

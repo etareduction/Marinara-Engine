@@ -440,6 +440,61 @@ try {
     asked[1]!.body.state.memories.find((item: { id: string }) => item.id === dockReply)?.timeAndPlace,
     dockPlace,
   );
+  // Only the newest reply's state is committed, when you answer it. An older reply switched to another swipe
+  // later shows that swipe's state, never the committed one it replaced. A reply after your latest message
+  // has not been answered, so its uncommitted state is not where the conversation is.
+  await gameStates.create({
+    ...tracker,
+    messageId: dockReply,
+    date: "Day 1",
+    time: "Noon",
+    location: "SWIPED_AWAY_PLACE",
+  });
+  const swipe = await chats.addSwipe(dockReply, "Cobalt refuge, I repeat on the lighthouse stair.");
+  await gameStates.create({
+    ...tracker,
+    messageId: dockReply,
+    swipeIndex: swipe.index,
+    date: "Day 1",
+    time: "Dusk",
+    location: "Lighthouse stair",
+    committed: false,
+  });
+  const [unanswered] = await chats.createMessagesBatch(sized.id, [
+    { role: "assistant", characterId: "reader", content: "The inn's fire burns low." },
+  ]);
+  await gameStates.create({
+    ...tracker,
+    messageId: unanswered!.id,
+    date: "Day 9",
+    time: "Midnight",
+    location: "UNANSWERED_PLACE",
+    committed: false,
+  });
+  const swipedRequests = requests.length;
+  await memory.prepare({
+    ...sizedInput,
+    messages: await chats.listMessages(sized.id),
+    continueMessageId: unanswered!.id,
+  });
+  const swipedAsked = requests
+    .slice(swipedRequests)
+    .filter((request) => request.kind === "decision" && request.body.state.memories);
+  assert.equal(swipedAsked.length, 2, "both passes ask");
+  assert.doesNotMatch(JSON.stringify(swipedAsked), /SWIPED_AWAY_PLACE|UNANSWERED_PLACE/);
+  const lighthouse = `Day 1, Dusk, Lighthouse stair (#${dockOath + 2})`;
+  for (const request of swipedAsked)
+    assert.equal(request.body.state.currentTimeAndPlace, `Day 9, Night, Inland inn (#${placedSource.length})`);
+  assert(
+    swipedAsked[0]!.body.state.memories.some(
+      (item: { timeAndPlace?: string }) => item.timeAndPlace === `${dockPlace} → ${lighthouse}`,
+    ),
+    "the dock scene runs from the oath to the swiped reply",
+  );
+  assert.equal(
+    swipedAsked[1]!.body.state.memories.find((item: { id: string }) => item.id === dockReply)?.timeAndPlace,
+    lighthouse,
+  );
 
   // When not one shortlisted message fits the room the summaries leave, even with the lower scene's room,
   // no excerpt can be recalled, so the Decision model is not asked to pick messages and no scene makes way (#7269).

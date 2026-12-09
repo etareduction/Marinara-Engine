@@ -516,6 +516,25 @@ export function createGameStateStorage(db: DB) {
       return map;
     },
 
+    /**
+     * Each message's row on the swipe it shows now, committed or not. Only the newest reply's row is committed
+     * when the user answers it, so an older reply's row is not when the user switched its swipe later, a tracker
+     * wrote it after the user's answer, or another reply followed it; the caller decides which rows to trust.
+     */
+    async getForActiveSwipes(chatId: string, messages: Array<{ id: string; activeSwipeIndex?: number | null }>) {
+      const map = new Map<string, typeof gameStateSnapshots.$inferSelect>();
+      if (messages.length === 0) return map;
+      const active = new Map(messages.map((message) => [message.id, message.activeSwipeIndex ?? 0]));
+      const rows = await db
+        .select()
+        .from(gameStateSnapshots)
+        .where(and(eq(gameStateSnapshots.chatId, chatId), inArray(gameStateSnapshots.messageId, [...active.keys()])))
+        .orderBy(desc(gameStateSnapshots.createdAt));
+      for (const row of rows)
+        if (row.swipeIndex === active.get(row.messageId) && !map.has(row.messageId)) map.set(row.messageId, row);
+      return map;
+    },
+
     /** Mark a specific snapshot as committed. */
     async commit(id: string, chatId?: string) {
       const condition = chatId

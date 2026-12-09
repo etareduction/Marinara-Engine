@@ -5810,15 +5810,19 @@ export function createAdvancedMemoryService(db: DB, { includeExcerptsInStatus = 
     // bedroom with no city looks like the one the characters are in.
     const tracked = new Map<string, { date: string; time: string; location: string }>();
     const looked = new Set<string>();
+    const answeredBefore = lastUser ? indexes.get(lastUser.id)! : -1;
     const trackStates = async (ids: string[]) => {
       const missing = [...new Set(ids)].filter((id) => !looked.has(id));
       if (!missing.length) return;
       for (const id of missing) looked.add(id);
-      const rows = await gameStates.getCommittedForMessages(
+      const rows = await gameStates.getForActiveSwipes(
         ctx.chatId,
-        missing.map((id) => fullById.get(id) ?? id),
+        missing.flatMap((id) => fullById.get(id) ?? []),
       );
       for (const [id, row] of rows) {
+        // The state of the swipe each message shows now. One the user has not answered yet may still be
+        // swiped away, so it counts only once committed; any message before their latest one was answered.
+        if (row.committed !== 1 && !(indexes.get(id)! < answeredBefore)) continue;
         const hidden = parseTrackerHiddenFields(row.hiddenTrackerFields);
         // Longer than a scene-detection hint: a place often ends with its city.
         const [date, time, location] = (["date", "time", "location"] as const).map((field) =>

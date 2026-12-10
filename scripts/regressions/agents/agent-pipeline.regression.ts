@@ -641,6 +641,8 @@ Use HTML sparingly and diegetically. Do not replace normal prose/dialogue unless
       assert.deepEqual(background.worldCustomFields, gameState.worldCustomFields);
       assert.equal(background.presentCharacters[0].outfit, "Travel cloak");
       assert.equal("mood" in background.presentCharacters[0], false);
+      // Thoughts are private: only the Character Tracker, which writes them, reads them back.
+      assert.equal("thoughts" in background.presentCharacters[0], false);
       assert.deepEqual(background.presentCharacters[0].customFields, { Loyalty: "Wavering" });
       assert.equal(background.presentCharacters[0].stats.length, 1);
       assert.equal("activeQuests" in background.playerStats, false);
@@ -716,6 +718,7 @@ Use HTML sparingly and diegetically. Do not replace normal prose/dialogue unless
       assert.equal("personaStats" in trackerBatch, false);
       const mixedBatch = compact(["character-tracker", "background"]);
       assertNoInternals(mixedBatch);
+      assert.equal(mixedBatch.presentCharacters[0].thoughts, "Watch the clerk.");
       assert.equal(mixedBatch.playerStats.inventoryTrackerInventory.length, 1);
       assert.equal("activeQuests" in mixedBatch.playerStats, false);
       const questBatch = compact(["quest", "background"]);

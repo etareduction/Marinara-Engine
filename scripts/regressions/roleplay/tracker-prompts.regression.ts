@@ -1079,7 +1079,8 @@ const cases: RegressionCase[] = [
             {
               name: "Mira",
               mood: "Calm",
-              customFields: { Goal: "Find the atlas", mood: "Duplicate mood" },
+              thoughts: "PRIVATE_THOUGHT_SENTINEL",
+              customFields: { Goal: "Find the atlas", mood: "Duplicate mood", thoughts: "Custom thought copy" },
             },
           ],
         },
@@ -1088,6 +1089,9 @@ const cases: RegressionCase[] = [
       });
       assert.match(promptBlock ?? "", /Moon Phase: Waxing/);
       assert.match(promptBlock ?? "", /Goal: Find the atlas/);
+      // Thoughts are private: the reply never sees them, under their own name or as a custom field.
+      assert.match(promptBlock ?? "", /mood: Calm/);
+      assert.doesNotMatch(promptBlock ?? "", /PRIVATE_THOUGHT_SENTINEL|Custom thought copy|thoughts:/);
       assert.doesNotMatch(promptBlock ?? "", /Duplicate lab/);
       assert.doesNotMatch(promptBlock ?? "", /Duplicate mood/);
       assert.match(promptBlock ?? "", /Field 62: 62/);

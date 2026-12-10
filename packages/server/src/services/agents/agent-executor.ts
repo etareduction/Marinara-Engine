@@ -501,11 +501,16 @@ const CHARACTER_ROW_CONTEXT_FIELDS = [
   "stats",
 ] as const;
 
-function allowlistCharacterRowsForContext(presentCharacters: unknown): unknown {
+/**
+ * Thoughts are private, so only the Character Tracker, which writes them, reads them back. Any other
+ * agent could carry them into a lorebook entry, a summary or the story.
+ */
+function allowlistCharacterRowsForContext(presentCharacters: unknown, withThoughts: boolean): unknown {
   if (!Array.isArray(presentCharacters)) return presentCharacters;
   return presentCharacters.filter(isRecord).map((character) => {
     const row: Record<string, unknown> = {};
     for (const field of CHARACTER_ROW_CONTEXT_FIELDS) {
+      if (field === "thoughts" && !withThoughts) continue;
       if (character[field] !== undefined) row[field] = character[field];
     }
     return row;
@@ -598,6 +603,7 @@ export function compactGameStateForAgentContext(gameState: unknown, agentTypes: 
     // Hidden fields first: their lock keys need the full row's characterId and name.
     next.presentCharacters = allowlistCharacterRowsForContext(
       compactPresentCharactersForHiddenFields(next.presentCharacters, hiddenFields),
+      agentTypes.includes("character-tracker"),
     );
   }
   const playerStats = filterPlayerStatsForContext(gameState.playerStats, sections);
@@ -3526,6 +3532,7 @@ function buildAgentExtras(
       JSON.stringify(
         allowlistCharacterRowsForContext(
           compactPresentCharactersForHiddenFields(context.characterTrackerHistory, hiddenFields),
+          true,
         ),
       ),
     );

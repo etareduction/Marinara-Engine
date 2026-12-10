@@ -104,7 +104,7 @@ function formatCharacterLine(character: any): string | null {
   if (character.mood) details.push(`mood: ${character.mood}`);
   if (character.appearance) details.push(`appearance: ${character.appearance}`);
   if (character.outfit) details.push(`outfit: ${character.outfit}`);
-  if (character.thoughts) details.push(`thoughts: ${character.thoughts}`);
+  // Thoughts stay out: they are private, so the reply would let characters read each other's minds.
   if (character.customFields && typeof character.customFields === "object" && !Array.isArray(character.customFields)) {
     for (const [fieldName, fieldValue] of Object.entries(character.customFields)) {
       const line = formatNamedValueLine({ name: fieldName, value: fieldValue }, CHARACTER_RESERVED_CUSTOM_FIELD_NAMES);

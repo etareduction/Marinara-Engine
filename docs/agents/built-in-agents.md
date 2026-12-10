@@ -167,6 +167,8 @@ Picks the best background for the current scene from your uploaded backgrounds. 
 
 Tracks the characters present, with their mood, actions, appearance, outfit, thoughts and per-character stats such as HP. It can also create portraits for new characters that have none.
 
+You see thoughts in the tracker, and the Character Tracker reads its last ones to keep them consistent. The main reply and the other agents never get them, so one character cannot know what another is thinking.
+
 A card that describes several people, such as a scenario card with a cast, can be tracked per person. Mark each person in the card text with a `[CHARACTER: Name]` header or a `Name:` field. Each member keeps their own name, mood, outfit, thoughts and portrait. They do not share the card's portrait. An old entry named after the card stays until the tracker reports an individual member to replace it. Manually added characters keep their manual identity.
 
 When a character returns after leaving the scene, the tracker reuses their latest saved stats and custom fields. Characters backed by cards also get their configured RPG pools and attributes. In a Merged Roleplay group, present characters can also set which character cards are active for the next reply. See [Automate active characters](../chats/group-chats.md#automate-active-characters-merged-only).

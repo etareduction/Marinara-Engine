@@ -1925,6 +1925,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
     let generationComplete = false;
     let restoredRoleplayInterruption = false;
+    let detachedSwipeAgentLore = false;
     let clientDisconnected = false;
     const stopSseKeepalive = startSseKeepalive(reply);
 
@@ -2052,6 +2053,21 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             if (!(error instanceof RoleplayInterruptionConflictError)) throw error;
             logger.debug("[interrupt] Preserving edited input during regeneration: %s", error.message);
           }
+        }
+      }
+
+      // A reroll is prompted, and its agents (the Lorebook Keeper above all) write, without the lore
+      // that agents took from the swipes it replaces. That lore is set aside on its swipes now and
+      // settled in the finally below: a saved reroll keeps only its own, a cancelled one gets it back.
+      if (input.regenerateMessageId) {
+        try {
+          detachedSwipeAgentLore = await chats.detachSwipeAgentLore(input.regenerateMessageId, input.chatId);
+        } catch (error) {
+          logger.warn(
+            error,
+            "[lorebook] Could not set aside agent lore before regenerating %s",
+            input.regenerateMessageId,
+          );
         }
       }
 
@@ -7006,6 +7022,20 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             lorebookKeeperSettings.readBehindMessages,
           );
           if (lorebookKeeperSettings.readBehindMessages > 0 && !historicalLorebookTarget) {
+            resolvedAgents.splice(resolvedAgents.indexOf(lkAgent), 1);
+          } else if (
+            historicalLorebookTarget &&
+            (await agentsStore.hasSuccessfulRunForMessage(
+              lkAgent.id,
+              input.chatId,
+              historicalLorebookTarget.id,
+              typeof historicalLorebookTarget.activeSwipeIndex === "number"
+                ? historicalLorebookTarget.activeSwipeIndex
+                : 0,
+            ))
+          ) {
+            // Read-behind reads the reply before the one being written. A reroll leaves that reply as it
+            // was, and the keeper already read the swipe it shows: reading it again only rewrites its lore.
             resolvedAgents.splice(resolvedAgents.indexOf(lkAgent), 1);
           } else if (
             runInterval > 1 &&
@@ -16179,6 +16209,13 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       }
       for (const runKey of customLorebookReadBehindRunKeys) {
         activeCustomLorebookReadBehindRuns.delete(runKey);
+      }
+      if (detachedSwipeAgentLore && input.regenerateMessageId) {
+        try {
+          await chats.settleSwipeAgentLore(input.regenerateMessageId);
+        } catch (error) {
+          logger.warn(error, "[lorebook] Could not settle agent lore after regenerating %s", input.regenerateMessageId);
+        }
       }
       if (conversationGenerationStartedAt != null && !conversationAssistantSaved) {
         clearGenerationInProgress(input.chatId, conversationGenerationStartedAt);

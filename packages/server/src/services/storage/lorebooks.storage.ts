@@ -1198,15 +1198,20 @@ export function createLorebooksStorage(db: DB) {
       // the HTTP schemas strip these fields, so a PATCH from the UI never
       // carries them.
       if (input.sourceAgentId !== undefined) {
-        // Agent write: snapshot the immediate pre-write state (depth-1 undo,
-        // mirroring addSwipe's outgoing-swipe backfill) and take the new refs.
+        // Agent write: snapshot the pre-write state and take the new refs. The snapshot is
+        // the entry as it was before the write's message first touched it: a second write
+        // from the same message (another agent, a later swipe) keeps it, so undoing that
+        // message, by deleting it or by showing another swipe, goes back past all of them.
         if (input.content !== undefined) {
           const current = (await db.select().from(lorebookEntries).where(eq(lorebookEntries.id, id)))[0];
+          const currentRefIds = new Set(parseSourceMessageRefs(current?.sourceMessageRefs).map((ref) => ref.id));
+          const sameMessage = !!input.sourceMessageRefs?.some((ref) => currentRefIds.has(ref.id));
           if (
             current &&
             ((!input.sourceMessageRefs?.length && !input.preserveProvenanceSnapshot) ||
-              current.sourceAgentId !== input.sourceAgentId ||
-              current.sourceMessageRefs !== serializeMessageRefs(input.sourceMessageRefs))
+              (!sameMessage &&
+                (current.sourceAgentId !== input.sourceAgentId ||
+                  current.sourceMessageRefs !== serializeMessageRefs(input.sourceMessageRefs))))
           ) {
             updates.previousContent = current.content;
             updates.previousSourceMessageRefs = current.sourceMessageRefs ?? "[]";

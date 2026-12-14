@@ -384,8 +384,17 @@ export interface AgentContext {
   /** The main response text (available for post-processing agents) */
   mainResponse: string | null;
   /**
+   * Messages before `mainResponse` that the same read-behind run records: what came since the agent's last
+   * run, oldest first.
+   */
+  batchMessages?: Array<{
+    role: string;
+    content: string;
+    characterId?: string;
+  }>;
+  /**
    * Messages after `mainResponse`, when a read-behind run reads an earlier reply. Context only: the agent
-   * records the reply they follow, and each later reply gets its own run.
+   * records the reply they follow, and later runs read the later replies.
    */
   laterMessages?: Array<{
     role: string;

@@ -254,6 +254,47 @@ export function getLorebookKeeperAutomaticTarget<T extends { id: string; role: s
   return assistants[assistants.length - readBehindMessages] ?? null;
 }
 
+export interface LorebookKeeperReadBehindBatch<T> {
+  target: T;
+  /** The chat messages the run records, oldest first, ending with the target. */
+  messages: T[];
+  /** Whether enough messages have reached the read-behind distance since the last run. */
+  due: boolean;
+}
+
+/**
+ * The messages one automatic read-behind run reads: every chat message after the furthest reply the keeper has
+ * read (`readMessageIds`, from its recent successful runs), up to the reply `readBehindMessages` back. The run is
+ * due once `runInterval` such messages have built up, so a keeper that runs every N messages still reads all of
+ * them, each once. The furthest reply, not the newest run, so a Backfill run on an old reply or a deleted reply
+ * does not send it back over what it read. With no read reply left in the chat it reads the last `runInterval`.
+ */
+export function getLorebookKeeperReadBehindBatch<T extends { id: string; role: string }>(
+  messages: T[],
+  readBehindMessages: number,
+  readMessageIds: readonly string[],
+  runInterval: number,
+): LorebookKeeperReadBehindBatch<T> | null {
+  const target = getLorebookKeeperAutomaticTarget(messages, readBehindMessages);
+  if (!target) return null;
+  const interval = Math.max(1, Math.trunc(runInterval) || 1);
+  const targetIndex = messages.indexOf(target);
+  const read = new Set(readMessageIds);
+  let lastReadIndex = -1;
+  messages.forEach((message, index) => {
+    if (read.has(message.id)) lastReadIndex = index;
+  });
+  const chat = (list: T[]) => list.filter((message) => message.role === "user" || message.role === "assistant");
+  if (lastReadIndex >= targetIndex) return { target, messages: [], due: false };
+  if (lastReadIndex < 0) {
+    return { target, messages: chat(messages.slice(0, targetIndex + 1)).slice(-interval), due: true };
+  }
+  const pending = chat(messages.slice(lastReadIndex + 1, targetIndex + 1));
+  // ponytail: a gap far longer than the interval (the keeper was off for a while) reads only its newest part;
+  // Backfill in the chat's Lorebook Keeper settings covers older replies one at a time.
+  return { target, messages: pending.slice(-interval * 2), due: pending.length >= interval };
+}
+
 export function getLorebookKeeperAutomaticPendingCount<T extends { id: string; role: string }>(
   messages: T[],
   readBehindMessages: number,
@@ -328,9 +369,13 @@ export function buildHistoricalLorebookKeeperContext<T extends LorebookKeeperMes
   baseContext: AgentContext,
   messages: T[],
   targetMessageId: string,
+  /** First message of a read-behind batch; the run records everything from it to the target. */
+  batchStartMessageId?: string | null,
 ): AgentContext | null {
   const targetIndex = messages.findIndex((message) => message.id === targetMessageId);
   if (targetIndex < 0) return null;
+  const foundStart = batchStartMessageId ? messages.findIndex((message) => message.id === batchStartMessageId) : -1;
+  const startIndex = foundStart >= 0 && foundStart < targetIndex ? foundStart : targetIndex;
 
   const toContextMessage = (message: T) => ({
     role: message.role,
@@ -350,7 +395,8 @@ export function buildHistoricalLorebookKeeperContext<T extends LorebookKeeperMes
   const targetMessage = messages[targetIndex]!;
   return {
     ...baseContext,
-    recentMessages: messages.slice(0, targetIndex).map(toContextMessage),
+    recentMessages: messages.slice(0, startIndex).map(toContextMessage),
+    batchMessages: messages.slice(startIndex, targetIndex).map(toContextMessage),
     mainResponse: targetMessage.content,
     mainResponseSegments: undefined,
     laterMessages: laterMessages.map(toContextMessage),

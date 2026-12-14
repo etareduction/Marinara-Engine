@@ -773,6 +773,7 @@ import {
   getCustomLorebookReadBehindMessages,
   getLorebookNamingScheme,
   getLorebookKeeperAutomaticTarget,
+  getLorebookKeeperReadBehindBatch,
   getLorebookKeeperSettings,
   loadLorebookKeeperExistingEntries,
   persistLorebookKeeperUpdates,
@@ -1071,6 +1072,7 @@ import {
   claimAutomaticVideoRun,
   type AutomaticVideoRunClaim,
   loadVideoRunInterval,
+  resolveAgentRunInterval,
   shouldSkipAgentByMessageInterval,
 } from "../services/generation/agent-cadence.js";
 import {
@@ -2510,6 +2512,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
       // ── Context message limit (from chat metadata, off by default) ──
       const lorebookKeeperSettings = getLorebookKeeperSettings(chatMeta);
+      /** First message of the read-behind batch the keeper records this turn, set when its run is due. */
+      let lorebookKeeperBatchStartMessageId: string | null = null;
       const contextMessageLimit = chatMeta.contextMessageLimit as number | null;
       if (
         !advancedMemoryEnabled &&
@@ -7016,27 +7020,32 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
           // ── Interval gating: only run every N user/assistant messages ──
           const lkAgent = resolvedAgents.find((a) => a.type === "lorebook-keeper")!;
-          const runInterval = (lkAgent.settings.runInterval as number) ?? 8;
-          const historicalLorebookTarget = getLorebookKeeperAutomaticTarget(
-            lorebookKeeperMessages,
-            lorebookKeeperSettings.readBehindMessages,
-          );
-          if (lorebookKeeperSettings.readBehindMessages > 0 && !historicalLorebookTarget) {
-            resolvedAgents.splice(resolvedAgents.indexOf(lkAgent), 1);
-          } else if (
-            historicalLorebookTarget &&
-            (await agentsStore.hasSuccessfulRunForMessage(
-              lkAgent.id,
-              input.chatId,
-              historicalLorebookTarget.id,
-              typeof historicalLorebookTarget.activeSwipeIndex === "number"
-                ? historicalLorebookTarget.activeSwipeIndex
-                : 0,
-            ))
-          ) {
-            // Read-behind reads the reply before the one being written. A reroll leaves that reply as it
-            // was, and the keeper already read the swipe it shows: reading it again only rewrites its lore.
-            resolvedAgents.splice(resolvedAgents.indexOf(lkAgent), 1);
+          const runInterval = resolveAgentRunInterval(lkAgent.settings, 8);
+          if (lorebookKeeperSettings.readBehindMessages > 0) {
+            // Read-behind reads settled replies. Each run reads every message that reached the read-behind
+            // distance since the last run, so the run interval sets how often it runs, not which replies it reads.
+            const recentRuns = await agentsStore.listRunsByTypeForChat("lorebook-keeper", input.chatId, 51);
+            const batch = getLorebookKeeperReadBehindBatch(
+              lorebookKeeperMessages,
+              lorebookKeeperSettings.readBehindMessages,
+              recentRuns.filter((run) => run.success).map((run) => run.messageId),
+              runInterval,
+            );
+            const alreadyRead =
+              !!batch &&
+              (await agentsStore.hasSuccessfulRunForMessage(
+                lkAgent.id,
+                input.chatId,
+                batch.target.id,
+                typeof batch.target.activeSwipeIndex === "number" ? batch.target.activeSwipeIndex : 0,
+              ));
+            // A reroll leaves the target as it was, and the keeper already read the swipe it shows: reading it
+            // again only rewrites its lore.
+            if (!batch?.due || alreadyRead || !batch.messages.length) {
+              resolvedAgents.splice(resolvedAgents.indexOf(lkAgent), 1);
+            } else {
+              lorebookKeeperBatchStartMessageId = batch.messages[0]!.id;
+            }
           } else if (
             runInterval > 1 &&
             (await shouldSkipAgentByMessageInterval({
@@ -13454,7 +13463,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               lorebookKeeperSettings.readBehindMessages,
             );
             const lorebookKeeperContext = historicalLorebookTarget
-              ? buildHistoricalLorebookKeeperContext(agentContext, lorebookKeeperMessages, historicalLorebookTarget.id)
+              ? buildHistoricalLorebookKeeperContext(
+                  agentContext,
+                  lorebookKeeperMessages,
+                  historicalLorebookTarget.id,
+                  lorebookKeeperBatchStartMessageId,
+                )
               : { ...agentContext, ...postReplyDecisionContext, mainResponse: agentCompletedResponse };
             const processedMessageId = historicalLorebookTarget?.id ?? (lastSavedMsg as any)?.id ?? "";
 
@@ -13525,6 +13539,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                       agentContext,
                       lorebookKeeperMessages,
                       historicalLorebookTarget.id,
+                      lorebookKeeperBatchStartMessageId,
                     ) ?? phaseRetryContext)
                   : phaseRetryContext;
                 const resolvedRetryContext = await resolveAgentContext(agentCfg, retryCtx);

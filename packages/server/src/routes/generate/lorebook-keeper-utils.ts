@@ -321,6 +321,9 @@ export function getCustomLorebookBackfillChunk<T extends { id: string; role: str
   };
 }
 
+/** Replies after a read-behind target that its agent sees as context. Automatic runs stop sooner, at the newest saved reply. */
+export const MAX_LATER_CONTEXT_REPLIES = 10;
+
 export function buildHistoricalLorebookKeeperContext<T extends LorebookKeeperMessage>(
   baseContext: AgentContext,
   messages: T[],
@@ -329,16 +332,28 @@ export function buildHistoricalLorebookKeeperContext<T extends LorebookKeeperMes
   const targetIndex = messages.findIndex((message) => message.id === targetMessageId);
   if (targetIndex < 0) return null;
 
+  const toContextMessage = (message: T) => ({
+    role: message.role,
+    content: message.content,
+    characterId: message.characterId ?? undefined,
+  });
+  // A read-behind run reads a settled reply, so what the story did after it is known: the agent sees those
+  // messages too, to record the reply as it turned out. A retry on an old reply can have the whole chat after
+  // it; the replies after the cap are left out.
+  const laterMessages: T[] = [];
+  let laterReplies = 0;
+  for (const message of messages.slice(targetIndex + 1)) {
+    laterMessages.push(message);
+    if (message.role === "assistant" && ++laterReplies >= MAX_LATER_CONTEXT_REPLIES) break;
+  }
+
   const targetMessage = messages[targetIndex]!;
   return {
     ...baseContext,
-    recentMessages: messages.slice(0, targetIndex).map((message) => ({
-      role: message.role,
-      content: message.content,
-      characterId: message.characterId ?? undefined,
-    })),
+    recentMessages: messages.slice(0, targetIndex).map(toContextMessage),
     mainResponse: targetMessage.content,
     mainResponseSegments: undefined,
+    laterMessages: laterMessages.map(toContextMessage),
   };
 }
 

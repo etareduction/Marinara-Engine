@@ -3068,6 +3068,20 @@ function buildAgentMessages(
     finalParts.push(`</assistant_response>`);
   }
 
+  if (context.mainResponse && context.laterMessages?.length) {
+    finalParts.push(`\n<later_messages>`);
+    finalParts.push(
+      `These messages came after the assistant_response, in order. They are context only: use them to see how the assistant_response turned out (what was corrected, contradicted or confirmed), and record only what the assistant_response itself establishes. The later messages are processed on their own turns.`,
+    );
+    for (const message of context.laterMessages) {
+      const role = message.role === "assistant" ? "assistant" : "user";
+      finalParts.push(
+        `<message role="${role}">\n${stripHtmlTags(message.content, true).slice(0, HISTORY_MESSAGE_MAX_CHARS)}\n</message>`,
+      );
+    }
+    finalParts.push(`</later_messages>`);
+  }
+
   if (context.preGenInjections?.length) {
     finalParts.push(`\n<pre_generation_injections>`);
     finalParts.push(JSON.stringify(context.preGenInjections));

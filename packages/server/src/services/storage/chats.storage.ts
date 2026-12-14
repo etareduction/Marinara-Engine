@@ -42,6 +42,8 @@ import {
   conversationCallSessions,
   conversationCallMessages,
   lorebookEntries,
+  lorebookFolders,
+  lorebooks,
   promptPresets,
 } from "../../db/schema/index.js";
 import { newId, now } from "../../utils/id-generator.js";
@@ -821,6 +823,53 @@ export function agentLoreCascadeChange(entry: AgentLoreProvenance, deletedIds: R
   };
 }
 
+/** Swipe-extra key holding the agent lore a swipe wrote, kept there while another swipe is shown. */
+export const SWIPE_AGENT_LORE_KEY = "agentLore";
+
+type LoreEntryRow = typeof lorebookEntries.$inferSelect;
+type SwipeAgentLore = { messageId: string; entries: LoreEntryRow[] };
+
+/** The columns that tell whether a set-aside entry is still as setting it aside left it. */
+const SWIPE_LORE_COMPARED_COLUMNS = [
+  "content",
+  "sourceAgentId",
+  "sourceMessageRefs",
+  "previousContent",
+  "previousSourceMessageRefs",
+  "previousSourceAgentId",
+] as const;
+
+export function readSwipeAgentLore(extra: unknown): SwipeAgentLore | null {
+  const value = parseExtraRecord(extra)[SWIPE_AGENT_LORE_KEY];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { messageId, entries } = value as { messageId?: unknown; entries?: unknown };
+  if (typeof messageId !== "string" || !Array.isArray(entries)) return null;
+  return {
+    messageId,
+    entries: entries.filter(
+      (entry): entry is LoreEntryRow =>
+        !!entry &&
+        typeof entry === "object" &&
+        typeof (entry as { id?: unknown }).id === "string" &&
+        typeof (entry as { lorebookId?: unknown }).lorebookId === "string",
+    ),
+  };
+}
+
+function withSwipeAgentLore(extra: unknown, lore: SwipeAgentLore | null): string {
+  const next = parseExtraRecord(extra);
+  if (lore && lore.entries.length > 0) next[SWIPE_AGENT_LORE_KEY] = lore;
+  else delete next[SWIPE_AGENT_LORE_KEY];
+  return JSON.stringify(next);
+}
+
+/** The refs with `messageId`'s swipe set to `swipeIndex`, serialized like the stored column. */
+function refsOnSwipe(value: unknown, messageId: string, swipeIndex: number): string {
+  return JSON.stringify(
+    parseSourceMessageRefs(value).map((ref) => (ref.id === messageId ? { id: ref.id, swipeIndex } : ref)),
+  );
+}
+
 export function createChatsStorage(db: DB) {
   // Characters are read and written through their own storage, never the table: a package bundles this file, and
   // its overlay answers that storage from the live Engine (Pasta-Devs/Marinara-Engine#9035).
@@ -1323,6 +1372,207 @@ export function createChatsStorage(db: DB) {
       }
     }
     return removed;
+  }
+
+  /**
+   * Agent lore follows the swipe that is shown. A reply's agent writes (the Lorebook Keeper's
+   * above all) are attributed to the swipe they were read from; once another swipe is shown,
+   * or a new one is being written, they are taken out of the lorebooks the way deleting the
+   * reply would take them out (cascadeAgentLorebookEntriesForMessages), and each entry as the
+   * swipe left it is kept on that swipe (`extra.agentLore`). restoreSwipeAgentLore puts them
+   * back when the swipe is shown again. Without this, a reroll was written, and its keeper run
+   * merged, with the lore of the swipes it replaced, and every reroll added another layer.
+   *
+   * Lore of `keepSwipeIndex` stays live; refs without a swipe count as the shown swipe's. Lore
+   * of `dropSwipeIndex`, or of a swipe that no longer exists, is taken out and not kept. Locked
+   * entries and entries a person owns (no sourceAgentId) are never touched. Runs inside the
+   * message's interruption queue. Returns the ids of dropped entries that were deleted.
+   */
+  async function stashMessageAgentLore(
+    owner: MessageRow,
+    keepSwipeIndex: number | null,
+    dropSwipeIndex: number | null = null,
+  ): Promise<string[]> {
+    // Every swipe change runs this, so find the message's entries before reading whole rows.
+    const candidateIds = (
+      await db
+        .select({
+          id: lorebookEntries.id,
+          locked: lorebookEntries.locked,
+          sourceMessageRefs: lorebookEntries.sourceMessageRefs,
+        })
+        .from(lorebookEntries)
+        .where(isNotNull(lorebookEntries.sourceAgentId))
+    )
+      .filter(
+        (entry) =>
+          entry.locked !== "true" && parseSourceMessageRefs(entry.sourceMessageRefs).some((ref) => ref.id === owner.id),
+      )
+      .map((entry) => entry.id);
+    if (candidateIds.length === 0) return [];
+    const live = await db.select().from(lorebookEntries).where(inArray(lorebookEntries.id, candidateIds));
+    const swipes = await readSwipes(owner.id);
+    const kept = new Map<string, LoreEntryRow[]>();
+    const removed: string[] = [];
+    const ownerIds = new Set([owner.id]);
+    for (const entry of live) {
+      const ref = parseSourceMessageRefs(entry.sourceMessageRefs).find((item) => item.id === owner.id)!;
+      const swipeIndex = ref.swipeIndex ?? owner.activeSwipeIndex;
+      if (swipeIndex === keepSwipeIndex) continue;
+      const swipe = swipeIndex === dropSwipeIndex ? undefined : swipes.find((row) => row.index === swipeIndex);
+      const change = agentLoreCascadeChange(entry, ownerIds);
+      if (!change) continue;
+      if (change === "delete") {
+        await db.delete(lorebookEntries).where(eq(lorebookEntries.id, entry.id));
+        if (!swipe) removed.push(entry.id);
+      } else {
+        await db
+          .update(lorebookEntries)
+          .set({ ...change, updatedAt: now() })
+          .where(eq(lorebookEntries.id, entry.id));
+      }
+      if (!swipe) continue;
+      // Vectors are rebuilt once the entry is back; they would only bloat the swipe.
+      const list = kept.get(swipe.id) ?? [];
+      list.push({ ...entry, embedding: null, embeddingSpaceId: null });
+      kept.set(swipe.id, list);
+    }
+    for (const [swipeId, entries] of kept) {
+      const swipe = swipes.find((row) => row.id === swipeId)!;
+      const previous = readSwipeAgentLore(swipe.extra);
+      const merged = [
+        ...(previous?.messageId === owner.id ? previous.entries : []).filter(
+          (old) => !entries.some((entry) => entry.id === old.id),
+        ),
+        ...entries,
+      ];
+      await writeSwipeAgentLore(owner.id, swipe, { messageId: owner.id, entries: merged });
+    }
+    return removed;
+  }
+
+  /**
+   * Keep (or clear, with null) a swipe's set-aside lore. The message row mirrors the shown
+   * swipe's extra and is copied back onto it on every swipe change, so a shown swipe's lore is
+   * written to both.
+   */
+  async function writeSwipeAgentLore(
+    messageId: string,
+    swipe: typeof messageSwipes.$inferSelect,
+    lore: SwipeAgentLore | null,
+  ) {
+    await db
+      .update(messageSwipes)
+      .set({ extra: withSwipeAgentLore(swipe.extra, lore) })
+      .where(eq(messageSwipes.id, swipe.id));
+    const message = await readMessage(messageId);
+    if (message && message.activeSwipeIndex === swipe.index) {
+      await db
+        .update(messages)
+        .set({ extra: withSwipeAgentLore(message.extra, lore) })
+        .where(eq(messages.id, messageId));
+    }
+  }
+
+  /**
+   * Put back the lore the shown swipe of `messageId` wrote (see stashMessageAgentLore). An entry
+   * comes back only while it is still as setting it aside left it: one someone edited, locked or
+   * replaced since stays as it is, and a removed entry does not return beside a newer one of the
+   * same name or into a deleted lorebook. Refs are pointed at the swipe's current index.
+   */
+  async function restoreSwipeAgentLore(messageId: string) {
+    const owner = await readMessage(messageId);
+    if (!owner) return;
+    const swipe = (await readSwipes(owner.id)).find((row) => row.index === owner.activeSwipeIndex);
+    if (!swipe) return;
+    const lore = readSwipeAgentLore(swipe.extra) ?? readSwipeAgentLore(owner.extra);
+    if (!lore) return;
+    // A copied chat's swipes carry the original's lore under the original's message id.
+    const entries = lore.messageId === owner.id ? lore.entries : [];
+    const ownerIds = new Set([owner.id]);
+    for (const entry of entries) {
+      const change = agentLoreCascadeChange(entry, ownerIds);
+      if (!change) continue;
+      const expected: Record<string, unknown> | null = change === "delete" ? null : { ...entry, ...change };
+      const [current] = await db.select().from(lorebookEntries).where(eq(lorebookEntries.id, entry.id));
+      const untouched =
+        expected && current
+          ? current.locked !== "true" &&
+            SWIPE_LORE_COMPARED_COLUMNS.every((column) => (current[column] ?? null) === (expected[column] ?? null))
+          : !expected && !current;
+      if (!untouched) continue;
+      const restored = {
+        content: entry.content,
+        keys: entry.keys,
+        tag: entry.tag,
+        sourceAgentId: entry.sourceAgentId,
+        sourceMessageRefs: refsOnSwipe(entry.sourceMessageRefs, owner.id, owner.activeSwipeIndex),
+        previousContent: entry.previousContent,
+        previousSourceMessageRefs: entry.previousSourceMessageRefs,
+        previousSourceAgentId: entry.previousSourceAgentId,
+        embedding: null,
+        embeddingSpaceId: null,
+        updatedAt: now(),
+      };
+      if (current) {
+        await db.update(lorebookEntries).set(restored).where(eq(lorebookEntries.id, entry.id));
+        continue;
+      }
+      const [book] = await db.select({ id: lorebooks.id }).from(lorebooks).where(eq(lorebooks.id, entry.lorebookId));
+      if (!book) continue;
+      const name = (entry.name ?? "").trim().toLowerCase();
+      const siblings = await db
+        .select({ name: lorebookEntries.name })
+        .from(lorebookEntries)
+        .where(eq(lorebookEntries.lorebookId, entry.lorebookId));
+      if (name && siblings.some((sibling) => (sibling.name ?? "").trim().toLowerCase() === name)) continue;
+      const folder = entry.folderId
+        ? (
+            await db
+              .select({ id: lorebookFolders.id })
+              .from(lorebookFolders)
+              .where(eq(lorebookFolders.id, entry.folderId))
+          )[0]
+        : undefined;
+      await db.insert(lorebookEntries).values({ ...entry, ...restored, folderId: folder ? entry.folderId : null });
+    }
+    await writeSwipeAgentLore(owner.id, swipe, null);
+  }
+
+  /** Shift the swipe index in live lore refs of `messageId` after swipe `removedIndex` is gone. */
+  async function shiftAgentLoreSwipeRefs(messageId: string, removedIndex: number) {
+    const shift = (value: string | null) => {
+      const refs = parseSourceMessageRefs(value);
+      if (!refs.some((ref) => ref.id === messageId && ref.swipeIndex !== null && ref.swipeIndex > removedIndex))
+        return null;
+      return JSON.stringify(
+        refs.map((ref) =>
+          ref.id === messageId && ref.swipeIndex !== null && ref.swipeIndex > removedIndex
+            ? { id: ref.id, swipeIndex: ref.swipeIndex - 1 }
+            : ref,
+        ),
+      );
+    };
+    const entries = await db
+      .select({
+        id: lorebookEntries.id,
+        sourceMessageRefs: lorebookEntries.sourceMessageRefs,
+        previousSourceMessageRefs: lorebookEntries.previousSourceMessageRefs,
+      })
+      .from(lorebookEntries)
+      .where(isNotNull(lorebookEntries.sourceAgentId));
+    for (const entry of entries) {
+      const sourceMessageRefs = shift(entry.sourceMessageRefs);
+      const previousSourceMessageRefs = shift(entry.previousSourceMessageRefs);
+      if (!sourceMessageRefs && !previousSourceMessageRefs) continue;
+      await db
+        .update(lorebookEntries)
+        .set({
+          ...(sourceMessageRefs ? { sourceMessageRefs } : {}),
+          ...(previousSourceMessageRefs ? { previousSourceMessageRefs } : {}),
+        })
+        .where(eq(lorebookEntries.id, entry.id));
+    }
   }
 
   async function readLatestMessageAt(chatId: string): Promise<string | null> {
@@ -3542,6 +3792,11 @@ export function createChatsStorage(db: DB) {
     async addSwipe(messageId: string, content: string, silent?: boolean) {
       return withInterruptionQueue([messageId], async (locked) => {
         if (!silent) await reconcileEffects(await readMessage(messageId), true, locked);
+        // The new swipe is written without the agent lore of the ones it joins.
+        if (!silent) {
+          const owner = await readMessage(messageId);
+          if (owner) await stashMessageAgentLore(owner, null);
+        }
         const existing = await this.getSwipes(messageId);
         const nextIndex = existing.length;
         const msg = await this.getMessage(messageId);
@@ -3596,6 +3851,10 @@ export function createChatsStorage(db: DB) {
         const target = swipes.find((s: any) => s.index === index);
         if (!target) return null;
         await reconcileEffects(await readMessage(messageId), true, locked);
+        // Agent lore follows the shown swipe: the outgoing swipe's is set aside here (onto the message
+        // extra the outgoing swipe is about to be saved from) and the incoming swipe's comes back below.
+        const owner = await readMessage(messageId);
+        const removedLore = owner ? await stashMessageAgentLore(owner, index) : [];
 
         // Before switching, save current message content and extra onto the outgoing swipe.
         const msg = await this.getMessage(messageId);
@@ -3624,6 +3883,7 @@ export function createChatsStorage(db: DB) {
           await invalidateMemoryChunksFrom(db, msg.chatId, msg.createdAt);
         }
         await reconcileEffects(await readMessage(messageId), false, locked);
+        await restoreSwipeAgentLore(messageId);
         // The chat variables follow the swipe that is shown.
         const variables =
           msg && msg.activeSwipeIndex !== index
@@ -3633,10 +3893,11 @@ export function createChatsStorage(db: DB) {
                 redo: swipeExtra.macroVariableChanges,
               }
             : null;
-        return { message: await this.getMessage(messageId), variables };
+        return { message: await this.getMessage(messageId), variables, removedLore };
       });
       const variables = switched?.variables;
       if (variables) await this.replayVariableChanges(variables.chatId, [variables.undo], [variables.redo]);
+      if (switched?.removedLore.length) await this.pruneLorebookChatMetadata(async () => switched.removedLore);
       return switched?.message ?? null;
     },
 
@@ -3648,6 +3909,14 @@ export function createChatsStorage(db: DB) {
         const swipes = await this.getSwipes(messageId);
         const target = swipes.find((s: any) => s.index === index);
         if (!target || swipes.length <= 1) return null;
+
+        // Agent lore of the removed swipe goes with it, as with a deleted message; while it was
+        // shown, the swipe shown next gets its own back below.
+        const removedLore = await stashMessageAgentLore(
+          msg,
+          msg.activeSwipeIndex === index ? null : msg.activeSwipeIndex,
+          index,
+        );
 
         const remaining = swipes.filter((s: any) => s.index !== index);
         const currentExtra = parseExtraRecord(msg.extra);
@@ -3804,16 +4073,46 @@ export function createChatsStorage(db: DB) {
           await invalidateMemoryChunksFrom(db, msg.chatId, msg.createdAt);
           await reconcileEffects(await readMessage(messageId), false, locked);
         }
+        await shiftAgentLoreSwipeRefs(messageId, index);
+        if (activeSwipeRemoved) await restoreSwipeAgentLore(messageId);
 
         // The chat variables follow the swipe that is shown.
         const variables = activeSwipeRemoved
           ? { chatId: msg.chatId, undo: currentExtra.macroVariableChanges, redo: nextExtra.macroVariableChanges }
           : null;
-        return { message: await this.getMessage(messageId), variables };
+        return { message: await this.getMessage(messageId), variables, removedLore };
       });
       const variables = removed?.variables;
       if (variables) await this.replayVariableChanges(variables.chatId, [variables.undo], [variables.redo]);
+      if (removed?.removedLore.length) await this.pruneLorebookChatMetadata(async () => removed.removedLore);
       return removed?.message ?? null;
+    },
+
+    /**
+     * Set aside the agent lore of a message about to be rerolled, so the new swipe is neither
+     * prompted with it nor has its own agent runs merge into it (see stashMessageAgentLore). The
+     * caller settles the message afterwards: the new swipe keeps what its own runs wrote, and a
+     * reroll that saved nothing gets the shown swipe's lore back. False when there is no such message.
+     */
+    async detachSwipeAgentLore(messageId: string, chatId?: string): Promise<boolean> {
+      return withInterruptionQueue([messageId], async () => {
+        const owner = await readMessage(messageId);
+        if (!owner || (chatId !== undefined && owner.chatId !== chatId)) return false;
+        await stashMessageAgentLore(owner, null);
+        return true;
+      });
+    },
+
+    /** Make a message's agent lore match the swipe it shows (after a reroll, whatever its outcome). */
+    async settleSwipeAgentLore(messageId: string) {
+      const removedLore = await withInterruptionQueue([messageId], async () => {
+        const owner = await readMessage(messageId);
+        if (!owner) return [];
+        const dropped = await stashMessageAgentLore(owner, owner.activeSwipeIndex);
+        await restoreSwipeAgentLore(messageId);
+        return dropped;
+      });
+      if (removedLore.length) await this.pruneLorebookChatMetadata(async () => removedLore);
     },
 
     /** Merge partial data into a swipe's extra JSON field. */

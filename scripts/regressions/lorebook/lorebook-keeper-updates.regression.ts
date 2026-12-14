@@ -12,6 +12,7 @@ import {
   customLorebookReadBehindRunKey,
   getCustomLorebookReadBehindMessages,
   getLorebookKeeperAutomaticTarget,
+  getLorebookKeeperReadBehindBatch,
   MAX_LATER_CONTEXT_REPLIES,
   mergeLorebookKeeperUpdateContent,
   persistLorebookKeeperUpdates,
@@ -250,6 +251,74 @@ assert.equal(
     /<later_messages>/u,
     "a run on the newest reply has nothing after it",
   );
+  assert.doesNotMatch(prompt, /<messages_to_record>/u, "a run that reads one reply has no batch");
+
+  // Read-behind batches: once a run interval's worth of messages has reached the read-behind distance, one run
+  // reads all of them, so a keeper that runs every N messages still reads every reply once.
+  const batchChat = Array.from({ length: 8 }, (_, index) => [
+    { id: `bu-${index}`, role: "user", content: `Batch turn ${index}` },
+    { id: `ba-${index}`, role: "assistant", content: `Batch reply ${index}` },
+  ]).flat();
+  const batch = getLorebookKeeperReadBehindBatch(batchChat, 2, ["ba-0", "ba-2"], 8)!;
+  assert.equal(batch.target.id, "ba-6");
+  assert.equal(batch.due, true);
+  assert.deepEqual(
+    batch.messages.map((message) => message.id),
+    ["bu-3", "ba-3", "bu-4", "ba-4", "bu-5", "ba-5", "bu-6", "ba-6"],
+  );
+  assert.equal(getLorebookKeeperReadBehindBatch(batchChat, 2, ["ba-3"], 8)!.due, false, "6 of 8 messages: not yet");
+  assert.equal(getLorebookKeeperReadBehindBatch(batchChat, 2, ["ba-6"], 8)!.due, false, "the target was read");
+  assert.equal(
+    getLorebookKeeperReadBehindBatch(batchChat, 2, ["ba-7"], 8)!.due,
+    false,
+    "after switching read-behind on, the keeper waits until its target passes the reply it last read",
+  );
+  assert.deepEqual(
+    getLorebookKeeperReadBehindBatch(batchChat, 2, ["deleted-reply"], 4)!.messages.map((message) => message.id),
+    ["bu-5", "ba-5", "bu-6", "ba-6"],
+    "with no read reply left in the chat, a run reads one interval",
+  );
+  assert.deepEqual(
+    getLorebookKeeperReadBehindBatch(batchChat, 2, ["ba-5"], 1)!.messages.map((message) => message.id),
+    ["bu-6", "ba-6"],
+  );
+
+  const batchContext = buildHistoricalLorebookKeeperContext(
+    context!,
+    batchChat,
+    batch.target.id,
+    batch.messages[0]!.id,
+  )!;
+  assert.equal(batchContext.mainResponse, "Batch reply 6");
+  assert.deepEqual(
+    batchContext.batchMessages?.map((message) => message.content),
+    ["Batch turn 3", "Batch reply 3", "Batch turn 4", "Batch reply 4", "Batch turn 5", "Batch reply 5", "Batch turn 6"],
+  );
+  assert.equal(batchContext.recentMessages.at(-1)?.content, "Batch reply 2");
+  assert.deepEqual(
+    batchContext.laterMessages?.map((message) => message.content),
+    ["Batch turn 7", "Batch reply 7"],
+  );
+
+  const batchCapture = makeCapturingProvider('{"updates":[]}');
+  await executeAgent(
+    makeRegressionAgentConfig({
+      type: "lorebook-keeper",
+      name: "Lorebook Keeper",
+      promptTemplate: "Record what the reply establishes.",
+      settings: { resultType: "lorebook_update" },
+    }) as any,
+    makeRegressionAgentContext({ ...batchContext, wrapFormat: "markdown", streaming: false }),
+    batchCapture.provider as any,
+    "regression-model",
+  );
+  const batchPrompt = batchCapture.calls[0]!.map((message: { content: string }) => message.content).join("\n");
+  assert.match(batchPrompt, /<messages_to_record>\n[^\n]+\n<message role="user">\nBatch turn 3\n<\/message>/u);
+  assert.match(
+    batchPrompt,
+    /<message role="user">\nBatch turn 6\n<\/message>\n<\/messages_to_record>\n\n<assistant_response>\nBatch reply 6\n<\/assistant_response>/u,
+  );
+  assert.match(batchPrompt, /how the messages_to_record and the assistant_response turned out/u);
 }
 
 // #5225: an update's whole-number order survives automatic and approval-gated writes, a stop during saving writes nothing, and updates route to a named book or a naming-scheme alias.

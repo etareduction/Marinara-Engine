@@ -3056,6 +3056,19 @@ function buildAgentMessages(
   // ── 3. Final instruction (user message) ──
   const finalParts: string[] = [];
 
+  const recordsBatch = !!context.mainResponse && !!context.batchMessages?.length;
+  if (recordsBatch) {
+    finalParts.push(`<messages_to_record>`);
+    finalParts.push(
+      `These messages came since your last run and before the assistant_response, in order. This run records them together with the assistant_response: treat them as part of the latest assistant response and record the durable facts they establish the same way.`,
+    );
+    for (const message of context.batchMessages!) {
+      const role = message.role === "assistant" ? "assistant" : "user";
+      finalParts.push(`<message role="${role}">\n${stripHtmlTags(message.content, true)}\n</message>`);
+    }
+    finalParts.push(`</messages_to_record>\n`);
+  }
+
   if (context.mainResponse) {
     finalParts.push(`<assistant_response>`);
     finalParts.push(formatAgentMainResponseForPrompt(context, options.preserveAssistantResponseMarkup === true));
@@ -3063,9 +3076,10 @@ function buildAgentMessages(
   }
 
   if (context.mainResponse && context.laterMessages?.length) {
+    const recorded = recordsBatch ? "the messages_to_record and the assistant_response" : "the assistant_response";
     finalParts.push(`\n<later_messages>`);
     finalParts.push(
-      `These messages came after the assistant_response, in order. They are context only: use them to see how the assistant_response turned out (what was corrected, contradicted or confirmed), and record only what the assistant_response itself establishes. The later messages are processed on their own turns.`,
+      `These messages came after the assistant_response, in order. They are context only: use them to see how ${recorded} turned out (what was corrected, contradicted or confirmed), and record only what ${recorded} ${recordsBatch ? "establish" : "itself establishes"}. The later messages are processed on later runs.`,
     );
     for (const message of context.laterMessages) {
       const role = message.role === "assistant" ? "assistant" : "user";

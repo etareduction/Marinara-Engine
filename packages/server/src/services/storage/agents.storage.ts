@@ -483,10 +483,11 @@ export function createAgentsStorage(db: DB) {
       return rows[0]?.agent_runs ?? null;
     },
 
-    async hasSuccessfulRunForMessage(agentConfigId: string, chatId: string, messageId: string) {
+    /** With `swipeIndex`, only a run on that swipe counts (a legacy run without one counts as swipe 0's). */
+    async hasSuccessfulRunForMessage(agentConfigId: string, chatId: string, messageId: string, swipeIndex?: number) {
       const resolvedAgentConfigId = await resolveAgentConfigId(agentConfigId);
       const rows = await db
-        .select({ id: agentRuns.id })
+        .select({ id: agentRuns.id, swipeIndex: agentRuns.swipeIndex })
         .from(agentRuns)
         .where(
           and(
@@ -495,9 +496,8 @@ export function createAgentsStorage(db: DB) {
             eq(agentRuns.messageId, messageId),
             eq(agentRuns.success, "true"),
           ),
-        )
-        .limit(1);
-      return rows.length > 0;
+        );
+      return rows.some((row) => swipeIndex === undefined || (row.swipeIndex ?? 0) === swipeIndex);
     },
 
     /** Get all echo chamber messages for a chat, ordered by creation time. */

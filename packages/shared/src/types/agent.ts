@@ -383,6 +383,15 @@ export interface AgentContext {
   }>;
   /** The main response text (available for post-processing agents) */
   mainResponse: string | null;
+  /**
+   * Messages after `mainResponse`, when a read-behind run reads an earlier reply. Context only: the agent
+   * records the reply they follow, and each later reply gets its own run.
+   */
+  laterMessages?: Array<{
+    role: string;
+    content: string;
+    characterId?: string;
+  }>;
   /** Speaker-attributed response segments when Roleplay Name Prefix is enabled. */
   mainResponseSegments?: Array<{
     characterId?: string;

@@ -12,12 +12,19 @@ import {
   customLorebookReadBehindRunKey,
   getCustomLorebookReadBehindMessages,
   getLorebookKeeperAutomaticTarget,
+  MAX_LATER_CONTEXT_REPLIES,
   mergeLorebookKeeperUpdateContent,
   persistLorebookKeeperUpdates,
   readLorebookKeeperUpdateOrder,
   resolveLorebookKeeperTarget,
   tryClaimCustomLorebookReadBehindRun,
 } from "../../../packages/server/src/routes/generate/lorebook-keeper-utils.js";
+import { executeAgent } from "../../../packages/server/src/services/agents/agent-executor.js";
+import {
+  makeCapturingProvider,
+  makeRegressionAgentConfig,
+  makeRegressionAgentContext,
+} from "../fixtures/prompt-helpers.js";
 
 // Issue #4135 — Markdown headings inside Lorebook Keeper content are content,
 // not approval-entry delimiters.
@@ -176,6 +183,72 @@ assert.equal(
   assert.deepEqual(
     context?.recentMessages.map((message) => message.content),
     ["First turn", "First reply", "Second turn"],
+  );
+  assert.deepEqual(
+    context?.laterMessages?.map((message) => message.content),
+    ["Newest turn"],
+    "a read-behind run sees what came after its reply",
+  );
+  const twoBack = buildHistoricalLorebookKeeperContext(
+    context!,
+    messages,
+    getLorebookKeeperAutomaticTarget(messages, 2)!.id,
+  );
+  assert.equal(twoBack?.mainResponse, "First reply");
+  assert.deepEqual(
+    twoBack?.laterMessages?.map((message) => message.content),
+    ["Second turn", "Second reply", "Newest turn"],
+  );
+
+  // A retry on an old reply can have the whole chat after it; only the first replies after it come along.
+  const longChat = [
+    { id: "old", role: "assistant", content: "Old reply" },
+    ...Array.from({ length: MAX_LATER_CONTEXT_REPLIES + 3 }, (_, index) => [
+      { id: `u-${index}`, role: "user", content: `Turn ${index}` },
+      { id: `a-${index}`, role: "assistant", content: `Reply ${index}` },
+    ]).flat(),
+  ];
+  const capped = buildHistoricalLorebookKeeperContext(context!, longChat, "old")!;
+  assert.equal(
+    capped.laterMessages?.filter((message) => message.role === "assistant").length,
+    MAX_LATER_CONTEXT_REPLIES,
+  );
+  assert.equal(capped.laterMessages?.at(-1)?.content, `Reply ${MAX_LATER_CONTEXT_REPLIES - 1}`);
+
+  // The keeper's prompt carries the later messages after its reply, marked as context.
+  const capture = makeCapturingProvider('{"updates":[]}');
+  await executeAgent(
+    makeRegressionAgentConfig({
+      type: "lorebook-keeper",
+      name: "Lorebook Keeper",
+      promptTemplate: "Record what the reply establishes.",
+      settings: { resultType: "lorebook_update" },
+    }) as any,
+    makeRegressionAgentContext({ ...twoBack!, wrapFormat: "markdown", streaming: false }),
+    capture.provider as any,
+    "regression-model",
+  );
+  const prompt = capture.calls[0]!.map((message: { content: string }) => message.content).join("\n");
+  assert.match(prompt, /<assistant_response>\nFirst reply\n<\/assistant_response>\n\n<later_messages>/u);
+  assert.match(prompt, /<message role="assistant">\nSecond reply\n<\/message>/u);
+  assert.match(prompt, /<message role="user">\nNewest turn\n<\/message>\n<\/later_messages>/u);
+
+  const latestCapture = makeCapturingProvider('{"updates":[]}');
+  await executeAgent(
+    makeRegressionAgentConfig({
+      type: "lorebook-keeper",
+      name: "Lorebook Keeper",
+      promptTemplate: "Record what the reply establishes.",
+      settings: { resultType: "lorebook_update" },
+    }) as any,
+    makeRegressionAgentContext({ mainResponse: "Newest reply" }),
+    latestCapture.provider as any,
+    "regression-model",
+  );
+  assert.doesNotMatch(
+    latestCapture.calls[0]!.map((message: { content: string }) => message.content).join("\n"),
+    /<later_messages>/u,
+    "a run on the newest reply has nothing after it",
   );
 }
 

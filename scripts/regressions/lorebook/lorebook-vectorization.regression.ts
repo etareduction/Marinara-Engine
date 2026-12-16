@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { createConnectionSchema } from "../../../packages/shared/src/schemas/connection.schema.js";
 import { createFileNativeDB } from "../../../packages/server/src/db/file-backed-store.js";
 import { lorebooksRoutes } from "../../../packages/server/src/routes/lorebooks.routes.js";
+import { warmMissingSemanticLorebookEmbeddings } from "../../../packages/server/src/services/lorebook/embeddings.js";
 import { resolveMemoryRecallEmbeddingSource } from "../../../packages/server/src/services/memory-recall-embedding.js";
 import { createConnectionsStorage } from "../../../packages/server/src/services/storage/connections.storage.js";
 
@@ -122,7 +123,10 @@ try {
       treatAsLocalEndpoint: true,
     }),
   );
-  const overrideBook = await request("POST", "/api/lorebooks", { name: "Override proof", excludeFromVectorization: false });
+  const overrideBook = await request("POST", "/api/lorebooks", {
+    name: "Override proof",
+    excludeFromVectorization: false,
+  });
   await request("POST", `/api/lorebooks/${overrideBook.id}/entries/bulk`, {
     entries: [{ name: "Entry 0", content: "Entry 0 content", order: 0 }],
   });
@@ -138,6 +142,51 @@ try {
   const querySource = await resolveMemoryRecallEmbeddingSource(db, { connectionId: chatConnection.id });
   assert.ok(querySource?.spaceId);
   assert.equal(overrideEntry.embeddingSpaceId, querySource.spaceId, "entries and chat-time queries share one space");
+
+  // Before a reply matches by meaning, entries of a semantic lorebook that lost or never got a vector (an
+  // edit, lore a reroll put back, a new agent entry) are embedded, so they need no second Vectorize click.
+  const edited = entries.find((entry: { name: string }) => entry.name === "Entry 3");
+  await request("PATCH", `/api/lorebooks/${book.id}/entries/${edited.id}`, { content: "Entry 3 rewritten" });
+  await request("POST", `/api/lorebooks/${book.id}/entries`, { name: "Entry 30", content: "Entry 30 content" });
+  const offBook = await request("POST", "/api/lorebooks", { name: "Vectors off", excludeFromVectorization: true });
+  await request("POST", `/api/lorebooks/${offBook.id}/entries`, { name: "Entry 40", content: "Entry 40 content" });
+  const neverBook = await request("POST", "/api/lorebooks", {
+    name: "Not vectorized",
+    excludeFromVectorization: false,
+  });
+  await request("POST", `/api/lorebooks/${neverBook.id}/entries`, { name: "Entry 50", content: "Entry 50 content" });
+  // Vectorized above through the override connection, so its vectors come from another model than the chat's.
+  await request("POST", `/api/lorebooks/${overrideBook.id}/entries`, { name: "Entry 60", content: "Entry 60 content" });
+  const semanticBooks = [book, offBook, neverBook, overrideBook];
+  const listSemanticEntries = async () =>
+    (await Promise.all(semanticBooks.map((item) => request("GET", `/api/lorebooks/${item.id}/entries`)))).flat();
+  const chatSource = await resolveMemoryRecallEmbeddingSource(db, { connectionId: connection.id });
+  assert.ok(chatSource);
+  const batchesBeforeUpkeep = batches.length;
+  assert.deepEqual(
+    await warmMissingSemanticLorebookEmbeddings(db, semanticBooks, await listSemanticEntries(), {
+      embeddingSource: chatSource,
+    }),
+    { attempted: 2, embedded: 2 },
+  );
+  assert.deepEqual(
+    batches.slice(batchesBeforeUpkeep),
+    [["Name: Entry 3\n\nContent: Entry 3 rewritten", "Name: Entry 30\n\nContent: Entry 30 content"]],
+    "one request, with nothing from the lorebook of another model",
+  );
+  const afterUpkeep = await listSemanticEntries();
+  const vectorOf = (name: string) => afterUpkeep.find((entry: { name: string }) => entry.name === name)?.embedding;
+  assert.deepEqual(vectorOf("Entry 3"), [3, 1], "an edited entry gets its vector back");
+  assert.deepEqual(vectorOf("Entry 30"), [30, 1], "a new entry in a semantic lorebook gets a vector");
+  assert.ok(!vectorOf("Entry 40")?.length, "a lorebook with vectors off is left alone");
+  assert.ok(!vectorOf("Entry 50")?.length, "a lorebook nobody vectorized still waits for the Vectorize button");
+  assert.ok(!vectorOf("Entry 60")?.length, "a lorebook vectorized with another model waits for a refresh");
+  assert.ok(!vectorOf("Entry 21")?.length, "an entry excluded from vectorization stays without one");
+  assert.deepEqual(
+    await warmMissingSemanticLorebookEmbeddings(db, semanticBooks, afterUpkeep, { embeddingSource: chatSource }),
+    { attempted: 0, embedded: 0 },
+  );
+  assert.equal(batches.length, batchesBeforeUpkeep + 1, "nothing left to embed sends no request");
 
   // A connection with no embedding model anywhere is refused rather than embedding with a client-sent guess.
   const noModelResponse = await app.inject({

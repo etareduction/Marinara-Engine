@@ -383,6 +383,7 @@ assert.equal(
       return { id: `created-${createdEntries.length}`, ...input };
     },
   };
+  const revectorizedIds: string[] = [];
   await persistLorebookKeeperUpdates({
     lorebooksStore: lorebooksStore as any,
     chatId: "chat-5225",
@@ -394,11 +395,20 @@ assert.equal(
       { entryName: "New Memory", content: "Created fact.", order: 300 },
       { entryName: "Default Memory", content: "Uses storage default.", order: "400" },
     ],
+    revectorizeEntry: async (entry) => {
+      revectorizedIds.push(entry.id);
+      if (entry.id === "created-1") throw new Error("embedding provider down");
+    },
   });
   assert.equal(updatedEntries[0]?.id, "existing-entry");
   assert.equal(updatedEntries[0]?.changes.order, 200);
   assert.equal(createdEntries[0]?.order, 300);
   assert.equal(Object.hasOwn(createdEntries[1] ?? {}, "order"), false);
+  assert.deepEqual(
+    revectorizedIds,
+    ["existing-entry", "created-1", "created-2"],
+    "new entries are embedded like updated ones, and one failed embedding does not stop the rest",
+  );
 
   const cancelledPersistence = new AbortController();
   let cancelledEntryWrites = 0;

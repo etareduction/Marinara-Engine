@@ -801,6 +801,17 @@ export async function persistLorebookKeeperUpdates(args: {
         keys,
         tag,
       });
+      // A new entry needs a vector as much as an updated one, or matching by meaning never finds it.
+      if (revectorizeEntry) {
+        try {
+          signal?.throwIfAborted();
+          await revectorizeEntry(created as LorebookEntry);
+          signal?.throwIfAborted();
+        } catch (err) {
+          signal?.throwIfAborted();
+          logger.warn(err, "[lorebook-keeper] Failed to embed new entry %s", createdEntry.id);
+        }
+      }
     }
   }
 

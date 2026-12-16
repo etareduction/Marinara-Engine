@@ -254,6 +254,39 @@ function buildLockMigrationState(row: LockMigrationStateSource): GameState {
   };
 }
 
+/**
+ * The state a new swipe starts from: `base`, the state before the reply, with the locks and hidden fields of
+ * `replaced`, the swipe the user rerolled, and the values those locks hold there. Nothing else of that swipe
+ * carries over. It is another telling, and a character it brought in or a place it went to would otherwise
+ * turn up in a telling where they never happened.
+ */
+export function withReplacedSwipeLocks<T extends GameStateRow>(base: T | null, replaced: GameStateRow | null) {
+  if (!replaced) return base;
+  const replacedState = buildLockMigrationState(replaced);
+  const fieldLocks = normalizeTrackerFieldLocksForState(replacedState.fieldLocks, replacedState);
+  const hiddenTrackerFields = serializeHiddenTrackerFields(replacedState.hiddenTrackerFields);
+  if (!base && trackerFieldLocksAreEmpty(fieldLocks) && !hiddenTrackerFields) return base;
+  const row = {
+    ...(base ?? (emptyGameStateRow(replaced.chatId) as T)),
+    fieldLocks: serializeFieldLocks(fieldLocks),
+    hiddenTrackerFields,
+  };
+  if (trackerFieldLocksAreEmpty(fieldLocks)) return row;
+  const kept = applyTrackerFieldLocksToGameStatePatch(
+    buildLockMigrationState(row) as GameState & Record<string, unknown>,
+    replacedState,
+    fieldLocks,
+  );
+  return {
+    ...row,
+    ...coerceSnapshotTextFields(kept),
+    worldCustomFields: JSON.stringify(normalizeWorldCustomFields(kept.worldCustomFields)),
+    presentCharacters: JSON.stringify(kept.presentCharacters ?? []),
+    playerStats: kept.playerStats ? JSON.stringify(kept.playerStats) : null,
+    personaStats: kept.personaStats ? JSON.stringify(kept.personaStats) : null,
+  };
+}
+
 export function createGameStateStorage(db: DB) {
   return {
     async getLatest(chatId: string) {
@@ -603,6 +636,8 @@ export function createGameStateStorage(db: DB) {
         messageId: string;
         swipeIndex: number;
         baseSnapshot: typeof gameStateSnapshots.$inferSelect | null;
+        /** A regeneration's: the swipe of `messageId` it replaces, whose locks carry over. */
+        replacedSwipeIndex?: number;
         compatibilityLocation?: string | null;
       },
     ) {
@@ -612,10 +647,14 @@ export function createGameStateStorage(db: DB) {
       return db.transaction(async (tx) => {
         const store = createGameStateStorage(tx);
         const storedBase = target.baseSnapshot ? await store.getById(target.baseSnapshot.id, chatId) : null;
-        // Re-reading the base drops the Tracker Panel edits a regeneration starts from, so lay them over again.
-        const base = storedBase
-          ? ((await store.applyManualEdits(chatId, target.messageId, storedBase)) ?? storedBase)
-          : null;
+        // Re-reading the base drops what a regeneration lays over it: the Tracker Panel edits on the
+        // replaced reply and the locks of the swipe it replaces, so lay them over again.
+        const base = withReplacedSwipeLocks(
+          storedBase ? ((await store.applyManualEdits(chatId, target.messageId, storedBase)) ?? storedBase) : null,
+          target.replacedSwipeIndex === undefined
+            ? null
+            : await store.getByChatAndMessage(chatId, target.messageId, target.replacedSwipeIndex),
+        );
         const snapshot = (await store.getByChatAndMessage(chatId, target.messageId, target.swipeIndex)) ?? base;
         if (!snapshot) throw new Error("No game-state snapshot is available to update.");
         const patch = applyTrackerFieldLocksToGameStatePatch({ [field]: value }, buildLockMigrationState(snapshot));

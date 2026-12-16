@@ -418,6 +418,7 @@ import {
   createGameStateStorage,
   parseStoredRulesetLive,
   parseStoredRulesetClocks,
+  withReplacedSwipeLocks,
 } from "../services/storage/game-state.storage.js";
 import {
   applyGameRulesetSheetTurn,
@@ -6428,6 +6429,24 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         // with the Tracker Panel edits made on the regenerated reply laid over it.
         const latestGameState = await selectedGameStateSnapshotPromise;
         const baseGameStateSnapshot = latestGameState;
+        // The new swipe's own row starts from that baseline too, never from the swipe being rerolled: that is
+        // another telling, and a character it brought in or a place it went to would carry into this one.
+        // Only the locks and hidden fields on the swipe the user had on screen carry over.
+        const replacedSwipeIndex: number | undefined = input.regenerateMessageId
+          ? typeof regenMsg?.activeSwipeIndex === "number"
+            ? regenMsg.activeSwipeIndex
+            : 0
+          : undefined;
+        const trackerBaseGameStateSnapshot =
+          input.regenerateMessageId && replacedSwipeIndex !== undefined
+            ? projectGameSnapshotLocation(
+                withReplacedSwipeLocks(
+                  baseGameStateSnapshot,
+                  await gameStateStore.getByChatAndMessage(input.chatId, input.regenerateMessageId, replacedSwipeIndex),
+                ),
+                ownerSpatialProjection,
+              )
+            : baseGameStateSnapshot;
         const allowLatestGameStateFallback = !input.regenerateMessageId;
         const gameState = latestGameState ? parseGameStateRow(latestGameState as Record<string, unknown>) : null;
 
@@ -9021,13 +9040,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           const pendingGameStateToolCalls: Parameters<typeof executeToolCalls>[0] = [];
           const persistGameStateToolCalls = async (messageId: string, swipeIndex: number) => {
             if (!pendingGameStateToolCalls.length || !messageId || generationSignal.aborted) return;
-            const siblingSnapshot = projectGameSnapshotLocation(
-              input.regenerateMessageId && swipeIndex > 0
-                ? await gameStateStore.getByChatAndMessage(input.chatId, messageId, swipeIndex - 1)
-                : null,
-              ownerSpatialProjection,
-            );
-            const toolBaseSnapshot = siblingSnapshot ?? baseGameStateSnapshot;
+            const toolBaseSnapshot = trackerBaseGameStateSnapshot;
             const results = await executeToolCalls(pendingGameStateToolCalls.splice(0), {
               applyGameStateUpdate: async ({ type, value }) => {
                 const field = type === "location_change" ? "location" : "time";
@@ -9040,6 +9053,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                     messageId,
                     swipeIndex,
                     baseSnapshot: toolBaseSnapshot,
+                    ...(replacedSwipeIndex !== undefined ? { replacedSwipeIndex } : {}),
                     ...(ownerSpatialProjection?.ownerMode === "game"
                       ? { compatibilityLocation: toolBaseSnapshot?.location ?? null }
                       : {}),
@@ -11764,9 +11778,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // Written for every saved turn of a ruleset game, changed or not, so each message and
           // swipe carries the state it ended with and the next turn, a swipe or a new session
           // always has a row to start from. A tracker that later rebuilds this row keeps it (see
-          // `create` in the game-state storage). The clone base matches the one the trackers use;
-          // the live state itself is passed explicitly, because a sibling swipe's row holds what
-          // THAT telling spent.
+          // `create` in the game-state storage). The clone base is the one the trackers use; the
+          // live state itself is passed explicitly, because the base holds the state before the turn.
           // What the turn leaves on the sheets: the sheet commands' own result when that pass ran,
           // and otherwise just the purchases the checks already paid for. Without the second half a
           // turn whose sheet pass was skipped or threw would keep the automatic successes a player
@@ -11788,18 +11801,13 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           };
           if ((liveAfterTurn || rulesetClocksAfterTurn !== undefined) && savedMsg?.id) {
             try {
-              const swipeIndex = savedSwipeIndex ?? 0;
-              const siblingSwipeRow =
-                input.regenerateMessageId && swipeIndex > 0
-                  ? await gameStateStore.getByChatAndMessage(input.chatId, savedMsg.id, swipeIndex - 1)
-                  : null;
               await gameStateStore.updateByMessage(
                 savedMsg.id,
-                swipeIndex,
+                savedSwipeIndex ?? 0,
                 input.chatId,
                 rulesetStatePatch,
                 undefined,
-                { baseSnapshot: siblingSwipeRow ?? baseGameStateSnapshot },
+                { baseSnapshot: trackerBaseGameStateSnapshot },
               );
               sendSseEvent(reply, { type: "game_state_patch", data: rulesetStatePatch });
             } catch (err) {
@@ -13838,19 +13846,6 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               : typeof (lastSavedMsg as { activeSwipeIndex?: unknown } | null)?.activeSwipeIndex === "number"
                 ? (lastSavedMsg as { activeSwipeIndex: number }).activeSwipeIndex
                 : 0;
-          const siblingSwipeRow =
-            input.regenerateMessageId && messageId && targetSwipeIndex > 0
-              ? await gameStateStore.getByChatAndMessage(input.chatId, messageId, targetSwipeIndex - 1)
-              : null;
-          // A value the trackers leave out keeps the user's edit, which the trackers were shown.
-          const siblingSwipeSnapshot = projectGameSnapshotLocation(
-            siblingSwipeRow
-              ? ((await gameStateStore.applyManualEdits(input.chatId, messageId, siblingSwipeRow)) ?? siblingSwipeRow)
-              : null,
-            ownerSpatialProjection,
-          );
-          const trackerBaseGameStateSnapshot = siblingSwipeSnapshot ?? baseGameStateSnapshot;
-
           const defaultResultMessageId = messageId;
           const defaultResultSwipeIndex = targetSwipeIndex;
           if (messageId && (await pinsApplyToChat(chatMeta))) {

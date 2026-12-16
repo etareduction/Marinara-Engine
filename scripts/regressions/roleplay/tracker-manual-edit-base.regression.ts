@@ -21,9 +21,10 @@ const { generateRoutes } = await import("../../../packages/server/src/routes/gen
 const { chatsRoutes } = await import("../../../packages/server/src/routes/chats.routes.js");
 const { createChatsStorage } = await import("../../../packages/server/src/services/storage/chats.storage.js");
 const { createAgentsStorage } = await import("../../../packages/server/src/services/storage/agents.storage.js");
-const { createConnectionsStorage } = await import("../../../packages/server/src/services/storage/connections.storage.js");
+const { createConnectionsStorage } =
+  await import("../../../packages/server/src/services/storage/connections.storage.js");
 const { createGameStateStorage } = await import("../../../packages/server/src/services/storage/game-state.storage.js");
-const { replaceBuiltInAgentDefinitions } = await import("../../../packages/shared/dist/index.js");
+const { replaceBuiltInAgentDefinitions, worldTrackerLockKey } = await import("../../../packages/shared/dist/index.js");
 const { parseGameStateRow } = await import("../../../packages/server/src/routes/generate/generate-route-utils.js");
 
 const trackerTypes = ["world-state", "character-tracker", "custom-tracker"];
@@ -485,6 +486,107 @@ try {
     const next = await capture(() => chatApi.generate({ userMessage: "Onwards." }));
     assertShows(next.main, ["Right place"], STALE, "the next message after a manual-tracker regeneration");
     assert.equal((await chatApi.lastAssistant()).chatId, chat.id);
+  }
+
+  // ── A new swipe starts from the reply before, not from the swipe it replaces ──
+  // Only a field lock on that swipe carries over, with the value it holds; what that telling's trackers
+  // wrote (a character it brought in, a place it went to) does not.
+  {
+    const chat = await chats.create({
+      name: "Tracker reroll",
+      mode: "roleplay",
+      characterIds: [],
+      connectionId: connection.id,
+      promptPresetId: null,
+    });
+    assert.ok(chat);
+    await chats.patchMetadata(chat.id, { enableAgents: true, activeAgentIds: trackerTypes });
+    const a1 = await chats.createMessage({ chatId: chat.id, role: "assistant", content: "We stand in the square." });
+    assert.ok(a1);
+    await states.commit(
+      await states.create({
+        chatId: chat.id,
+        messageId: a1.id,
+        swipeIndex: 0,
+        date: null,
+        time: null,
+        location: "Old town",
+        weather: "Clear",
+        temperature: "temp-mild",
+        worldCustomFields: [],
+        presentCharacters: [{ characterId: "alice", name: "Alice", mood: "mood-calm" } as never],
+        recentEvents: [],
+        personaStats: null,
+        playerStats: null,
+      }),
+      chat.id,
+    );
+    await chats.createMessage({ chatId: chat.id, role: "user", content: "We walk on." });
+    const chatApi = api(chat.id);
+    const swipeZero = {
+      "world-state": { location: "Swipe place", temperature: "temp-swipe" },
+      "character-tracker": {
+        presentCharacters: { updates: [{ characterId: "bob", name: "Bob", thoughts: "thought-from-swipe-0" }] },
+      },
+      "custom-tracker": { updates: [] },
+    };
+    trackerOutputs = swipeZero;
+    await chatApi.generate();
+    const a2 = await chatApi.lastAssistant();
+    const rows = async (swipeIndex: number) => {
+      const state = parseGameStateRow((await states.getByChatAndMessage(chat.id, a2.id, swipeIndex)) ?? {});
+      return {
+        location: state.location,
+        temperature: state.temperature,
+        characters: state.presentCharacters.map((character) => character.name).sort(),
+        thoughts: state.presentCharacters.map((character) => character.thoughts ?? null).filter(Boolean),
+      };
+    };
+    assert.deepEqual(await rows(0), {
+      location: "Swipe place",
+      temperature: "temp-swipe",
+      characters: ["Alice", "Bob"],
+      thoughts: ["thought-from-swipe-0"],
+    });
+
+    // The rerolled swipe's trackers only touch Alice and the weather, as the new telling never meets Bob.
+    const reroll = {
+      "world-state": { weather: "Rain" },
+      "character-tracker": { presentCharacters: { updates: [{ characterId: "alice", mood: "mood-new" }] } },
+      "custom-tracker": { updates: [] },
+    };
+    trackerOutputs = reroll;
+    const first = await capture(() => chatApi.regenerate(a2.id));
+    assertShows(first.trackers, ["Old town"], ["Swipe place", "thought-from-swipe-0"], "reroll tracker prompts");
+    assert.deepEqual(
+      await rows(1),
+      { location: "Old town", temperature: "temp-mild", characters: ["Alice"], thoughts: [] },
+      "a rerolled swipe keeps nothing the replaced swipe's trackers wrote",
+    );
+    // A field the user locked on the swipe on screen stays locked when they reroll it, at the value it holds
+    // there, even when that is not the newest swipe.
+    await chats.setActiveSwipe(a2.id, 0);
+    await chatApi.edit(
+      { messageId: a2.id, swipeIndex: 0 },
+      { fieldLocks: { [worldTrackerLockKey("location")]: true } },
+    );
+    trackerOutputs = { ...reroll, "world-state": { location: "Generated place", weather: "Rain" } };
+    await chatApi.regenerate(a2.id);
+    assert.deepEqual(
+      await rows(2),
+      { location: "Swipe place", temperature: "temp-mild", characters: ["Alice"], thoughts: [] },
+      "a lock carries its value to the new swipe, nothing else of that swipe does",
+    );
+    assert.deepEqual(parseGameStateRow((await states.getByChatAndMessage(chat.id, a2.id, 2)) ?? {}).fieldLocks, {
+      [worldTrackerLockKey("location")]: true,
+    });
+
+    // The reply after the kept swipe builds on that swipe alone.
+    await chats.setActiveSwipe(a2.id, 1);
+    trackerOutputs = NO_CHANGES;
+    const next = await capture(() => chatApi.generate({ userMessage: "We look around." }));
+    assertShows(next.main, ["Old town"], ["Swipe place", "Bob"], "the next message after the reroll");
+    assertShows(next.trackers, ["Old town"], ["Swipe place", "thought-from-swipe-0"], "the next tracker prompts");
   }
 
   console.log("tracker manual edit base regression passed");

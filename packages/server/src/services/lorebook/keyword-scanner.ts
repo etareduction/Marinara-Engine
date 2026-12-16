@@ -772,8 +772,8 @@ export function scanForActivatedEntries(
         entry: candidate.entry,
         matchedKeys: [`[semantic:${candidate.similarity.toFixed(3)}]`],
         // Semantic candidates describe the same current scan context as a key
-        // matched in the latest user turn. Giving both this marker keeps the
-        // budget selector neutral between keyword and vector activation.
+        // matched in the latest user turn. The budget selector still ranks
+        // every keyword match ahead of a semantic-only one (lorebookSelectionRank).
         matchedCurrentContext: latestUserText.length > 0,
         injectionOrder: candidate.entry.order,
         activationSources: [recursionPass ? "recursive" : "semantic"],

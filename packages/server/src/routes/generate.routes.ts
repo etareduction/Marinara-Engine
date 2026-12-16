@@ -477,7 +477,11 @@ import { createAppSettingsStorage } from "../services/storage/app-settings.stora
 import { gameTtsEmotionIndicatorsEnabled } from "../services/tts-emotion-guidance.js";
 import { createAgentConcurrencyLimiter } from "../services/agents/agent-concurrency.js";
 import { getCustomAgentImportPolicy } from "../services/agents/custom-agent-import-policy.service.js";
-import { buildLorebookSemanticEmbeddingsById, warmLorebookEntryEmbeddings } from "../services/lorebook/embeddings.js";
+import {
+  buildLorebookSemanticEmbeddingsById,
+  warmLorebookEntryEmbeddings,
+  warmMissingSemanticLorebookEmbeddings,
+} from "../services/lorebook/embeddings.js";
 import { applyRegexScriptsToPromptMessages } from "../services/regex/regex-application.js";
 import {
   filterRelevantLorebooks,
@@ -4115,6 +4119,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           if (hasVectorizedEntries && memoryRecallVectorizerAvailable) {
             const allLorebooks = (await lorebooksStore.list()) as unknown as Lorebook[];
             const relevantLorebooks = filterRelevantLorebooks(allLorebooks, lorebookScopeFilters) as Lorebook[];
+            try {
+              await warmMissingSemanticLorebookEmbeddings(app.db, relevantLorebooks, activeEntries, {
+                embeddingSource: memoryRecallEmbeddingSource,
+                signal: generationSignal,
+              });
+            } catch (err) {
+              logger.warn(err, "[lorebook-embeddings] Could not embed entries missing a vector before matching");
+            }
             const semanticEmbeddings = await buildLorebookSemanticEmbeddingsById({
               lorebooks: relevantLorebooks,
               entries: activeEntries,

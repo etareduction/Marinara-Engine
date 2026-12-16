@@ -219,6 +219,40 @@ export async function warmLorebookEntryEmbeddings(
   return { attempted: candidates.length, embedded };
 }
 
+/**
+ * Embeds the entries a semantic lorebook is missing, one batch per call, before it is matched by meaning.
+ * Storage clears an entry's vector whenever its text changes, as when a reroll or a message delete puts agent
+ * lore back or a person edits the entry, and an agent's embedding of a new entry can fail. Matching skips an
+ * entry without a vector, so until someone vectorized the lorebook again those entries could only activate
+ * by keyword. Only lorebooks with vectors on that already hold one are filled in, so switching vectors on
+ * still waits for the Vectorize button, and a lorebook vectorized with another model waits for a refresh.
+ */
+export async function warmMissingSemanticLorebookEmbeddings(
+  db: DB,
+  lorebooks: Array<Pick<Lorebook, "id" | "excludeFromVectorization">>,
+  entries: LorebookEntry[],
+  options: LorebookEmbeddingOptions = {},
+): Promise<LorebookEmbeddingWarmupResult> {
+  const result = { attempted: 0, embedded: 0 };
+  for (const lorebook of lorebooks) {
+    if (lorebook.excludeFromVectorization) continue;
+    // A whole lorebook goes to the warmup, so it checks new vectors against that lorebook's stored ones.
+    const lorebookEntries = entries.filter((entry) => entry.lorebookId === lorebook.id);
+    const vectorized = lorebookEntries.some((entry) => !entry.excludeFromVectorization && entry.embedding?.length);
+    const missing = lorebookEntries.some(
+      (entry) => entry.enabled && !entry.excludeFromVectorization && !entry.embedding?.length,
+    );
+    if (!vectorized || !missing) continue;
+    // The warmup would embed first and only then refuse vectors from another model, on every reply.
+    const spaceId = options.embeddingSource?.spaceId;
+    if (spaceId && hasIncompatibleEmbeddingSpace(lorebookEntries, spaceId)) continue;
+    const warmed = await warmLorebookEntryEmbeddings(db, lorebookEntries, options);
+    result.attempted += warmed.attempted;
+    result.embedded += warmed.embedded;
+  }
+  return result;
+}
+
 export async function semanticShortlistLorebookEntries(
   entries: LorebookEntry[],
   query: string,

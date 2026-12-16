@@ -102,6 +102,29 @@ const ids = (rows: Array<{ entry: { id: string } }>) => rows.map((row) => row.en
   );
 }
 
+// At the same order, an entry whose key is named in the scan window (here only in the last reply) goes in before
+// entries the semantic search found without a key, even though semantic matches count as current context; of
+// the semantic matches, the closer one goes first.
+{
+  const text = "Yuri drives the grey Golf and speaks plain English.";
+  const semantic = (id: string, score: number) => ({
+    ...activation(id, text),
+    matchedKeys: [`[semantic:${score.toFixed(3)}]`],
+    activationSources: ["semantic" as const],
+    matchedCurrentContext: true,
+  });
+  const named = { ...activation("named-in-last-reply", text), matchedCurrentContext: false };
+  const entries = [semantic("semantic-weak", 0.31), semantic("semantic-strong", 0.47), named];
+  const size = run(entries, 0, 1).budgetSkippedEntries[0]?.estimatedTokens ?? 0;
+  assert.ok(size > 0);
+  const result = run(entries, 0, size * 2);
+  assert.deepEqual(ids(result.selected), ["named-in-last-reply", "semantic-strong"]);
+  assert.deepEqual(
+    result.budgetSkippedEntries.map((entry) => entry.id),
+    ["semantic-weak"],
+  );
+}
+
 // The full scan, as a chat with its Lorebook Token Budget at 0 runs it.
 const db = await getDB();
 try {

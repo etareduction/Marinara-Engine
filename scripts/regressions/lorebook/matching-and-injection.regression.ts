@@ -765,7 +765,7 @@ const cases: RegressionCase[] = [
     },
   },
   {
-    name: "semantic lorebook matches share current-context priority with keyword matches",
+    name: "semantic lorebook matches count as current context but rank after keyword matches in the budget",
     run() {
       const entry = {
         id: "entry-semantic",
@@ -893,9 +893,10 @@ const cases: RegressionCase[] = [
         6,
         0,
       );
+      // A named key outranks a semantic-only match even when the semantic entry has the lower order.
       assert.deepEqual(
         budgetedMixedMatches.map((match) => match.entry.id),
-        ["entry-semantic-current"],
+        ["entry-keyword-current"],
       );
     },
   },

@@ -549,12 +549,27 @@ function resolveFinalLorebookContent(
   return typeof result === "string" ? { content: result } : result;
 }
 
+/**
+ * Budget rank of an activated entry, best first. A key named in the latest user turn comes first, then a key
+ * named elsewhere in the scan window (often the last reply, which names the people and places of the scene),
+ * and only then an entry the semantic search found without a key. Semantic matches are fuzzy: at a low
+ * threshold dozens of loosely related entries match, and while they ranked with the latest user turn they
+ * filled the budget and pushed out the entries for whoever the scene was about.
+ */
+function lorebookSelectionRank(activated: ActivatedEntry): number {
+  if (activated.entry.constant) return 0;
+  const semanticOnly =
+    activated.activationSources.length > 0 && activated.activationSources.every((source) => source === "semantic");
+  if (semanticOnly) return 3;
+  return activated.matchedCurrentContext ? 1 : 2;
+}
+
 function lorebookSelectionOrder(a: ActivatedEntry, b: ActivatedEntry): number {
-  if (a.entry.constant && !b.entry.constant) return -1;
-  if (!a.entry.constant && b.entry.constant) return 1;
-  if (a.matchedCurrentContext && !b.matchedCurrentContext) return -1;
-  if (!a.matchedCurrentContext && b.matchedCurrentContext) return 1;
-  return a.injectionOrder - b.injectionOrder;
+  const rank = lorebookSelectionRank(a) - lorebookSelectionRank(b);
+  if (rank !== 0) return rank;
+  if (a.injectionOrder !== b.injectionOrder) return a.injectionOrder - b.injectionOrder;
+  // Of two semantic matches with the same order, the closer one goes first.
+  return (readSemanticScore(b.matchedKeys) ?? 0) - (readSemanticScore(a.matchedKeys) ?? 0);
 }
 
 function lorebookInjectionOrder(a: ActivatedEntry, b: ActivatedEntry): number {

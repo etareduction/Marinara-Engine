@@ -42,6 +42,13 @@ export interface ChatMessage {
    * current scene. A cache breakpoint on this message goes right before it, so the rest stays readable from the cache.
    */
   varyingSuffix?: string;
+  /**
+   * Internal: the start of `content` that changes less often than the rest, such as a system prompt before its Chat
+   * Summary. When this message gets a cache breakpoint, another one goes right after it, so a change further on still
+   * reads it from the cache. An empty prefix on a message of its own says this of the messages before it: once they are
+   * joined into one, their text becomes the prefix.
+   */
+  stablePrefix?: string;
 }
 
 export interface ChatMediaAttachment {

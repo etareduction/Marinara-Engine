@@ -689,13 +689,26 @@ function varyingSuffixOf(message: PromptRoleMessage): string | undefined {
   return suffix && message.content.endsWith(suffix) ? suffix : undefined;
 }
 
+/** A message's `stablePrefix`, while its content still starts with it. An empty one counts (see `stablePrefix`). */
+function stablePrefixOf(message: PromptRoleMessage): string | undefined {
+  const prefix = message.stablePrefix;
+  return prefix !== undefined && message.content.startsWith(prefix) ? prefix : undefined;
+}
+
 function appendPromptMessageContent(target: PromptRoleMessage, source: PromptRoleMessage) {
   // Once part of a message changes every turn, so does everything after it.
   const targetSuffix = varyingSuffixOf(target);
   const varyingSuffix = targetSuffix ? `${targetSuffix}\n\n${source.content}` : varyingSuffixOf(source);
+  // The first split point stays; the source's counts only after text that does not change every turn.
+  const targetPrefix = stablePrefixOf(target);
+  const sourcePrefix = targetPrefix === undefined && !targetSuffix ? stablePrefixOf(source) : undefined;
+  const stablePrefix =
+    targetPrefix ?? (sourcePrefix === undefined ? undefined : `${target.content}\n\n${sourcePrefix}`);
   target.content = `${target.content}\n\n${source.content}`;
   if (varyingSuffix) target.varyingSuffix = varyingSuffix;
   else delete target.varyingSuffix;
+  if (stablePrefix !== undefined) target.stablePrefix = stablePrefix;
+  else delete target.stablePrefix;
   if (target.contextKind !== source.contextKind) {
     delete target.contextKind;
   }

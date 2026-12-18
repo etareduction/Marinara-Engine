@@ -487,6 +487,33 @@ function contentWithCacheBreakpoint(
 }
 
 /**
+ * The content with `mark` on the start of its first text part, split off there, when that part starts with one of
+ * `stablePrefixes` (see `ChatMessage.stablePrefix`) and has more text after it; otherwise undefined.
+ */
+function contentWithPrefixBreakpoint(
+  content: unknown,
+  mark: Record<string, unknown>,
+  stablePrefixes: readonly string[],
+): unknown[] | undefined {
+  const parts = wireContentParts(content);
+  const index = parts.findIndex(
+    (part) => typeof part === "object" && part !== null && (part as Record<string, unknown>).type === "text",
+  );
+  if (index < 0) return undefined;
+  const part = parts[index] as Record<string, unknown>;
+  const text = typeof part.text === "string" ? part.text : "";
+  const prefix = stablePrefixes.find((item) => item.trim() && text.startsWith(item) && text.slice(item.length).trim());
+  if (!prefix) return undefined;
+  const { cache_control: _cacheControl, prompt_cache_breakpoint: _breakpoint, ...plain } = part;
+  return [
+    ...parts.slice(0, index),
+    { ...plain, text: prefix, ...mark },
+    { ...part, text: text.slice(prefix.length) },
+    ...parts.slice(index + 1),
+  ];
+}
+
+/**
  * The messages with OpenRouter's block cache breakpoints for `family`. Every family but Gemini gets one at the end of
  * the system prompt. Gemini gets only that one; its leading system messages become one message first, so the mark sits
  * in the first system message as OpenRouter's guide shows. Claude and Qwen also get the newest user or assistant text
@@ -500,6 +527,10 @@ function contentWithCacheBreakpoint(
  *
  * Every family but Gemini, whose system mark caches the whole system prompt anyway, places a mark before any of
  * `varyingSuffixes` that ends the marked text.
+ *
+ * Claude also gets a mark after the first of `stablePrefixes` that starts a system message, such as the preset text
+ * before the Chat Summary, so a new summary still reads that text from the cache. With the top-level field that makes
+ * four, Anthropic's limit; the other families' limits were never measured, so they don't get it.
  */
 function withOpenRouterCacheBreakpoints(
   messages: ChatCompletionsWireMessage[],
@@ -507,6 +538,7 @@ function withOpenRouterCacheBreakpoints(
   cacheControl: OpenRouterCacheControl,
   cachingAtDepth: number,
   varyingSuffixes: readonly string[] = [],
+  stablePrefixes: readonly string[] = [],
 ): ChatCompletionsWireMessage[] {
   const result = [...messages];
   const firstTurn = result.findIndex((message) => message.role !== "system" && message.role !== "developer");
@@ -529,6 +561,14 @@ function withOpenRouterCacheBreakpoints(
     return !!content;
   };
   for (let index = systemCount - 1; index >= 0 && !mark(index); index--);
+  if (family === "claude") {
+    for (let index = 0; index < systemCount; index++) {
+      const content = contentWithPrefixBreakpoint(result[index]!.content, breakpoint, stablePrefixes);
+      if (!content) continue;
+      result[index] = { ...result[index]!, content };
+      break;
+    }
+  }
   const newest = result.length - 1;
   if (family === "openai") {
     const markUser = (index: number) => result[index]!.role === "user" && mark(index);
@@ -2023,7 +2063,8 @@ export class OpenAIProvider extends BaseLLMProvider {
 
   /**
    * Marks what OpenRouter caches for the model's family (see `openRouterCacheFamily`) when the connection caches.
-   * `messages` are the request's own messages, whose `varyingSuffix` keeps a mark before text that changes every turn.
+   * `messages` are the request's own messages, whose `varyingSuffix` keeps a mark before text that changes every turn
+   * and whose `stablePrefix` adds one after text that changes less often than the rest.
    */
   private applyOpenRouterPromptCaching(
     body: Record<string, unknown>,
@@ -2050,6 +2091,11 @@ export class OpenAIProvider extends BaseLLMProvider {
         normalizeCachingAtDepth(options.cachingAtDepth),
         messages.flatMap((message) =>
           message.varyingSuffix && message.content.endsWith(message.varyingSuffix) ? [message.varyingSuffix] : [],
+        ),
+        messages.flatMap((message) =>
+          message.role === "system" && message.stablePrefix && message.content.startsWith(message.stablePrefix)
+            ? [message.stablePrefix]
+            : [],
         ),
       );
     }

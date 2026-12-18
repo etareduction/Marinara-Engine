@@ -162,8 +162,10 @@ export function resolveAdvancedMemoryPrompt<T extends { content: string }>(
   // Where the scene excerpt or recall starts inside its message, kept until the text around it is final. Both change
   // every turn, so everything after it does too (see `ChatMessage.varyingSuffix`).
   const varyingStart = `__MARINARA_ADVANCED_MEMORY_VARYING_${randomUUID()}__`;
+  // Where the Chat Summary starts, kept the same way (see `ChatMessage.stablePrefix`).
+  const summaryStart = `__MARINARA_ADVANCED_MEMORY_SUMMARY_${randomUUID()}__`;
   const markVarying = (placement: AdvancedMemoryPlacement, text: string) =>
-    placement.markerType === "chat_summary" ? text : `${varyingStart}${text}`;
+    `${placement.markerType === "chat_summary" ? summaryStart : varyingStart}${text}`;
   for (const placement of placements) {
     const skippedRecall =
       (placement.markerType === "recalled_scenes" || placement.markerType === "recalled_messages") &&
@@ -240,11 +242,20 @@ export function resolveAdvancedMemoryPrompt<T extends { content: string }>(
   pruneEmptyPromptWrappers(result);
   // Wherever the preset or the prompt assembler put them (a preset without a slot gets the assembler's placeholder at
   // the end of the system prompt), a cache breakpoint on their message goes before them, so the text above stays cached.
+  // The Chat Summary changes when a scene closes, far more often than the preset text above it, so the breakpoint also
+  // goes before the summary when no such text comes earlier. A summary that opens its own message gets an empty prefix:
+  // joined after the system prompt, the system prompt becomes its prefix.
   for (const message of result) {
-    const start = message.content.indexOf(varyingStart);
-    if (start < 0) continue;
-    message.content = message.content.split(varyingStart).join("");
-    (message as { varyingSuffix?: string }).varyingSuffix = message.content.slice(start);
+    const varyingAt = message.content.indexOf(varyingStart);
+    const summaryAt = message.content.indexOf(summaryStart);
+    if (varyingAt < 0 && summaryAt < 0) continue;
+    const summaryFirst = summaryAt >= 0 && (varyingAt < 0 || summaryAt < varyingAt);
+    message.content = message.content.split(varyingStart).join("").split(summaryStart).join("");
+    if (varyingAt >= 0) {
+      const start = varyingAt - (summaryFirst ? summaryStart.length : 0);
+      (message as { varyingSuffix?: string }).varyingSuffix = message.content.slice(start);
+    }
+    if (summaryFirst) (message as { stablePrefix?: string }).stablePrefix = message.content.slice(0, summaryAt);
   }
   return result;
 }

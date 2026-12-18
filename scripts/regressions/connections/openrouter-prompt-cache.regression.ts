@@ -168,6 +168,97 @@ try {
     assert.deepEqual(changed.messages[0].content, [text("Stable rules\n\nExcerpt, then more", fiveMinutes)]);
   });
 
+  await test("Claude: a new Chat Summary still reads the preset text above it from the cache", async () => {
+    // The Chat Summary changes when a scene closes; the preset text above it changes only when someone edits it. With
+    // one mark at the end of the system prompt, every new summary wrote that text to the cache again.
+    const placements = [
+      createAdvancedMemoryPlacement("chat_summary", "xml"),
+      createAdvancedMemoryPlacement("current_scene_summary", "xml"),
+    ];
+    const prompt = (system: string, summary: string) =>
+      postProcessMessages(
+        resolveAdvancedMemoryPrompt(
+          [
+            { role: "system" as const, content: system, contextKind: "prompt" as const },
+            { role: "user" as const, content: "u1", contextKind: "history" as const },
+            { role: "assistant" as const, content: "a1", contextKind: "history" as const },
+          ],
+          placements,
+          { chatSummary: summary, currentSceneSummary: "The scene began at dusk." },
+        ).map(({ role, content, contextKind, varyingSuffix, stablePrefix }) => ({
+          role,
+          content,
+          contextKind,
+          varyingSuffix,
+          stablePrefix,
+        })),
+      );
+    const turn = async (system: string, summary: string, model = "anthropic/claude-opus-5.5") => {
+      const messages = prompt(system, summary);
+      const body = await send(messages, { model, enableCaching: true });
+      const parts = body.messages[0].content;
+      assert.equal(parts.map((part: { text: string }) => part.text).join(""), messages[0]!.content, "same text");
+      return { body, parts };
+    };
+    // A preset with a slot for the summary, and the excerpt's placeholder at the end of the system prompt.
+    const slotted = `Stable rules\n\n${placements[0]!.token}\n\n${placements[1]!.token}`;
+    const first = await turn(slotted, "Earlier evenings");
+    const next = await turn(slotted, "Earlier evenings. The museum.");
+    assert.deepEqual(first.parts[0], text("Stable rules\n\n", fiveMinutes), "the preset text has its own mark");
+    assert.match(first.parts[1].text, /^<chat_summary>/u);
+    assert.deepEqual(first.parts[1].cache_control, fiveMinutes, "the summary keeps the system prompt's mark");
+    assert.doesNotMatch(first.parts[1].text, /dusk/u);
+    assert.equal(first.parts[2].cache_control, undefined, "the excerpt stays after both");
+    assert.match(first.parts[2].text, /dusk/u);
+    assert.deepEqual(next.parts[0], first.parts[0], "a new summary still reads the preset text from the cache");
+    assert.notDeepEqual(next.parts[1], first.parts[1]);
+    assert.deepEqual(first.body.cache_control, fiveMinutes);
+    assert.equal(marks(first.body), 3, "with the top-level field, four: Anthropic's limit");
+    // A preset without a slot: the summary opens a message of its own, joined after the system prompt.
+    const unslotted = await turn("Stable rules", "Earlier evenings");
+    assert.deepEqual(unslotted.parts[0], text("Stable rules\n\n", fiveMinutes));
+    assert.match(unslotted.parts[1].text, /^<chat_summary>/u);
+    // Text that changes every turn before the summary leaves no stable prefix.
+    const late = `Stable rules\n\n${placements[1]!.token}\n\n${placements[0]!.token}`;
+    assert.equal(prompt(late, "Earlier evenings")[0]!.stablePrefix, undefined);
+    assert.equal((await turn(late, "Earlier evenings")).parts.length, 2, "only the excerpt's split");
+    // Families whose mark limits were never measured send the system prompt as before.
+    const qwen = await turn(slotted, "Earlier evenings", "qwen/qwen3-max");
+    assert.equal(qwen.parts.length, 2);
+    assert.match(qwen.parts[0].text, /^Stable rules\n\n<chat_summary>/u);
+    // A prefix the text no longer starts with adds no mark.
+    const changed = await send(
+      [
+        { role: "system", content: "Other rules\n\nSummary", stablePrefix: "Stable rules\n\n" },
+        { role: "user", content: "u1" },
+      ],
+      { model: "anthropic/claude-opus-5.5", enableCaching: true },
+    );
+    assert.deepEqual(changed.messages[0].content, [text("Other rules\n\nSummary", fiveMinutes)]);
+  });
+
+  await test("Joined system messages keep the first stable prefix, and none after per-turn text", () => {
+    const joined = (...messages: ChatMessage[]) => postProcessMessages(messages)[0]!;
+    assert.equal(
+      joined({ role: "system", content: "Rules" }, { role: "system", content: "Summary", stablePrefix: "" })
+        .stablePrefix,
+      "Rules\n\n",
+    );
+    assert.equal(
+      joined(
+        { role: "system", content: "Rules\n\nSummary", stablePrefix: "Rules\n\n" },
+        { role: "system", content: "Card", stablePrefix: "" },
+      ).stablePrefix,
+      "Rules\n\n",
+    );
+    const varying = joined(
+      { role: "system", content: "Rules\n\nExcerpt", varyingSuffix: "Excerpt" },
+      { role: "system", content: "Summary", stablePrefix: "" },
+    );
+    assert.equal(varying.stablePrefix, undefined);
+    assert.equal(varying.varyingSuffix, "Excerpt\n\nSummary");
+  });
+
   await test("Gemini: exactly one mark, inside one first system message, and no top-level field", async () => {
     for (const streaming of [false, true]) {
       const body = await send(
@@ -254,7 +345,10 @@ try {
       assert.equal(at.at(-1), messages.length - 1, "the newest turn is marked, so a swipe rereads everything");
       for (const index of at.slice(1)) assert.equal(body.messages[index].role, "user", `turn ${turns}: user text only`);
       const history = at.slice(1, -1);
-      assert.ok(history.every((index) => index <= messages.length - 1 - 5), "history marks keep the cache depth");
+      assert.ok(
+        history.every((index) => index <= messages.length - 1 - 5),
+        "history marks keep the cache depth",
+      );
       // Checkpoints sit every 10 history messages, so a chat this long has two at least 5 messages back.
       if (turns >= 13) assert.equal(history.length, 2, `turn ${turns} marks two checkpoints`);
       if (previous.length) {

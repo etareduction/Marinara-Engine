@@ -55,7 +55,8 @@ function hasCacheBreakpoints(messages: ChatMessage[]): boolean {
 
 /**
  * The system field: one string, or text blocks when one of them caches. With marked messages, the marked blocks cache
- * whatever the connection's switch says; without, the last block caches when the connection caches.
+ * whatever the connection's switch says; without, the last block caches when the connection caches, and so does the
+ * start of it that changes less often than the rest (see `ChatMessage.stablePrefix`).
  */
 function anthropicSystemField(systemMessages: ChatMessage[], options: ChatOptions, marked: boolean) {
   if (systemMessages.length === 0) return undefined;
@@ -68,10 +69,14 @@ function anthropicSystemField(systemMessages: ChatMessage[], options: ChatOption
     // Text that changes every turn goes after the breakpoint, so the rest is read from the cache on the next turn.
     const suffix = message.varyingSuffix;
     const stable = suffix && message.content.endsWith(suffix) ? message.content.slice(0, -suffix.length) : "";
-    if (!stable.trim()) return [{ type: "text" as const, text: message.content, cache_control: cacheControl }];
+    const cached = stable.trim() ? stable : message.content;
+    // Marked messages keep the caller's breakpoints, no more.
+    const prefix = marked ? undefined : message.stablePrefix;
+    const split = !!prefix?.trim() && cached.startsWith(prefix) && !!cached.slice(prefix.length).trim();
     return [
-      { type: "text" as const, text: stable, cache_control: cacheControl },
-      { type: "text" as const, text: suffix! },
+      ...(split ? [{ type: "text" as const, text: prefix!, cache_control: cacheControl }] : []),
+      { type: "text" as const, text: split ? cached.slice(prefix!.length) : cached, cache_control: cacheControl },
+      ...(stable.trim() ? [{ type: "text" as const, text: suffix! }] : []),
     ];
   });
 }

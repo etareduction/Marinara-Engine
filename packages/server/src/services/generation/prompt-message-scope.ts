@@ -17,6 +17,8 @@ export type GenerationPromptMessage = {
   providerMetadata?: Record<string, unknown>;
   /** The end of `content` that changes every turn (see `ChatMessage.varyingSuffix`). */
   varyingSuffix?: string;
+  /** The start of `content` that changes less often than the rest (see `ChatMessage.stablePrefix`). */
+  stablePrefix?: string;
 };
 
 type CharacterPromptScopeInfo = {

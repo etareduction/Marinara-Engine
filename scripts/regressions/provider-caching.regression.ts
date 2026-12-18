@@ -129,6 +129,43 @@ try {
     ]);
   });
 
+  await test("Anthropic also caches the system prompt's stable prefix apart from the rest", async () => {
+    const provider = new AnthropicProvider(`${baseUrl}/anthropic`, "test");
+    const summary = "<chat_summary>Earlier evenings</chat_summary>";
+    const excerpt = "<current_scene_summary>The scene began at dusk.</current_scene_summary>";
+    const system: ChatMessage = {
+      role: "system",
+      content: `Stable system\n\n${summary}\n\n${excerpt}`,
+      stablePrefix: "Stable system\n\n",
+      varyingSuffix: excerpt,
+    };
+    await provider.chatComplete([system, { role: "user", content: "Latest user" }], {
+      model: "claude-opus-5",
+      stream: false,
+      enableCaching: true,
+    });
+    assert.deepEqual(requests.at(-1)!.system, [
+      { type: "text", text: "Stable system\n\n", cache_control: { type: "ephemeral" } },
+      { type: "text", text: `${summary}\n\n`, cache_control: { type: "ephemeral" } },
+      { type: "text", text: excerpt },
+    ]);
+    // Marked messages keep exactly the caller's breakpoints.
+    await provider.chatComplete(
+      [
+        { ...system, cacheBreakpoint: true },
+        { role: "user", content: "Latest user" },
+      ],
+      {
+        model: "claude-opus-5",
+        stream: false,
+      },
+    );
+    assert.deepEqual(requests.at(-1)!.system, [
+      { type: "text", text: `Stable system\n\n${summary}\n\n`, cache_control: { type: "ephemeral" } },
+      { type: "text", text: excerpt },
+    ]);
+  });
+
   await test("Anthropic keeps depth instructions at their history position on both request paths", async () => {
     const provider = new AnthropicProvider(`${baseUrl}/anthropic`, "test");
     for (const model of ["claude-opus-5", "claude-sonnet-4-20250514"]) {

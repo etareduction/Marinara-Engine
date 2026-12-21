@@ -48,9 +48,10 @@ To find a script, type in **Search regexes**. It matches script names and patter
 2. Click the folder icon on a script row to open **Move to folder**.
 3. Pick the folder. To move a script out, pick **No folder (top level)**.
 
-Click a folder name to expand or collapse it. Turn the folder switch off to pause its scripts across chats. The header shows **Paused**. Each script keeps its saved switch position. A script that is enabled but sits in a paused folder shows a gray switch and a **Paused by folder** label. Deleting the folder moves its scripts to the top level, where they follow their own switches.
+Click a folder name to expand or collapse it. Turn the folder switch off to pause its scripts across chats. The header shows **Paused**. Each script keeps its saved switch position. A script that is enabled but sits in a paused folder shows a gray switch and a **Paused by folder** label. A folder inside a paused folder is paused too. Deleting the folder moves its scripts to the folder above it, or to the top level, where they follow their own switches. Folders can hold folders: see [Folders inside folders](../characters/library-organization.md#folders-inside-folders).
 
 Folders group scripts without changing when they run. Click **Execution order** to see the full list in the order it runs. Drag a script by its handle to change that order. When you have no folders, the list is already in execution order.
+
 ### Change several scripts at once
 
 1. Click **Select regex scripts**.
@@ -67,14 +68,14 @@ The search pattern. Write only the pattern, without a slash at the start or end.
 
 ### Replace With
 
-The text that replaces each match. Leave it empty to delete the match. Reuse captured text with `$1`, `$2` and so on. These case changes work before a capture:
+The text that replaces each match. Leave it empty to delete the match. Reuse captured text with `$1`, `$2` and so on. `$0`, `$&` and `{{match}}` put back the whole match, as in SillyTavern. These case changes work before a capture:
 
-| Write | Result |
-| --- | --- |
-| `\u$1` | Capitalizes the first letter of the capture |
-| `\U$1\E` | Makes the whole capture uppercase |
-| `\l$1` | Lowercases the first letter of the capture |
-| `\L$1\E` | Makes the whole capture lowercase |
+| Write    | Result                                      |
+| -------- | ------------------------------------------- |
+| `\u$1`   | Capitalizes the first letter of the capture |
+| `\U$1\E` | Makes the whole capture uppercase           |
+| `\l$1`   | Lowercases the first letter of the capture  |
+| `\L$1\E` | Makes the whole capture lowercase           |
 
 Literal backslash text, such as a Windows path like `C:\Users`, is kept as written.
 
@@ -82,17 +83,24 @@ Literal backslash text, such as a Windows path like `C:\Users`, is kept as writt
 
 Toggle buttons that change how the pattern matches. A new script starts with `g` and `i` on.
 
-| Flag | Meaning |
-| --- | --- |
-| `g` | Global: replace every match, not only the first |
-| `i` | Case-insensitive |
-| `m` | Multiline: `^` and `$` match at line breaks |
-| `s` | dotAll: `.` also matches newline characters |
+| Flag          | Meaning                                              |
+| ------------- | ---------------------------------------------------- |
+| `g`           | Global: replace every match, not only the first      |
+| `i`           | Case-insensitive                                     |
+| `m`           | Multiline: `^` and `$` match at line breaks          |
+| `s`           | dotAll: `.` also matches newline characters          |
 | `u`, `y`, `d` | Unicode, sticky and match indices, for special cases |
 
 ### Trim Strings
 
-An optional list of plain strings removed after the replacement runs. Click **Add trim string** to add a row and the **X** button to remove one. Use it for a fixed piece of text that is easier to type than to match with a pattern.
+An optional list of plain strings to remove. Click **Add trim string** to add a row and the **X** button to remove one. Use it for a fixed piece of text that is easier to type than to match with a pattern.
+
+Once a script has a trim string, **Trim from** decides where they are removed:
+
+- **Whole result**: from the whole message after the replacement, even where the pattern doesn't match. New scripts start here.
+- **Matched text (like SillyTavern)**: only from the matched text that `$0`, `{{match}}` or `$1` put back. Text you typed in **Replace With** and the rest of the message stay as they are, and nothing changes where the pattern doesn't match.
+
+Scripts imported from SillyTavern use **Matched text**. Scripts imported before this option existed used **Whole result**; if one of them now removes too much, import it again or switch it to **Matched text**.
 
 ### Live Test
 
@@ -104,8 +112,8 @@ Paste sample text, and the result appears under **Result:**. **Live Test** check
 
 **Apply To** decides which side of the chat a script watches. Keep at least one selected. You can pick both.
 
-- **AI Output**: runs on AI replies before they are displayed.
-- **User Input**: runs on your messages before they are sent.
+- **AI Output**: runs on AI replies.
+- **User Input**: runs on your own messages.
 
 ### Apply Mode
 
@@ -115,7 +123,9 @@ Paste sample text, and the result appears under **Result:**. **Live Test** check
 - **Only Prompt**: changes what the model receives, also shown in the prompt preview. The display and the saved message stay the same. Use it to strip something the model keeps copying.
 - **Both**: changes the display and the prompt text.
 
-For your own messages, a **User Input** script set to **Only Display** or **Both** rewrites the message just before it is sent. The saved and sent message changes, not only how it looks. There is no display-only mode for outgoing messages.
+**User Input** scripts work the same way as on AI replies, as in SillyTavern. An **Only Display** script changes how your message looks in chat, and the message is saved as you typed it. **Both** also changes what the model receives, and **Only Prompt** changes only that.
+
+Messages you sent before this worked this way already have their **Only Display** and **Both** scripts written into the saved text. Those older messages show as they were saved, so a script is not applied twice. Messages imported from SillyTavern are saved as typed, so the scripts apply to them.
 
 ### Execution Order and Depth Range
 
@@ -146,11 +156,11 @@ Opening the full editor from this card leaves the Character Editor. If the chara
 
 Character-scoped scripts do not run in every chat on their own. A per-chat setting controls them. Open **Chat Settings**. The **Scoped Regex Scripts** section appears only when at least one character in that chat has scoped scripts.
 
-| Mode | What happens |
-| --- | --- |
-| **Disabled** (default) | Scoped scripts are off. Only global scripts run. |
-| **Exclusive** | Each scoped script changes only messages from its own character. |
-| **Chat** | Every scoped script changes every message in the chat. |
+| Mode                   | What happens                                                     |
+| ---------------------- | ---------------------------------------------------------------- |
+| **Disabled** (default) | Scoped scripts are off. Only global scripts run.                 |
+| **Exclusive**          | Each scoped script changes only messages from its own character. |
+| **Chat**               | Every scoped script changes every message in the chat.           |
 
 **Use preset default** follows the prompt preset's **Scoped regex default**. Choosing a mode overrides it for this chat. To start new chats with a mode, use one of these:
 

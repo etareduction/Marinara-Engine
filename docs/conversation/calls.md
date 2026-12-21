@@ -42,7 +42,7 @@ The master **Commands** switch in the same section must be on for in-call comman
 
 Text to Speech decides which characters can speak and with which voice. Read [Text to Speech (TTS) Setup](../media/tts-setup.md) for the full walkthrough. In short:
 
-1. Open **Connections** and click the **Voice** row in the **Jobs** box.
+1. Open **Connections** and click **Voice** on the **Jobs** page.
 2. Pick a voice model or a voice service. Picking one turns Text to Speech on. The account of that model supplies the key and address.
 3. Click the gear of the **Voice** row to open **Voice settings**.
 4. In **Who speaks**, pick a **Shared voice**, or give characters and personas their own voices under **Character and persona voices**. Per-character voices make group calls easier to follow.
@@ -89,6 +89,20 @@ The call composer has a **Message in call** box, **Send**, an emoji, GIF and sti
 If you stay muted a while you see "You are muted! Remember to unmute yourself first if you want to talk."
 
 If you leave the Conversation during a call, it shrinks into a floating popout with the chat name, elapsed time and **End call**. Click the popout to return. The call keeps running while you browse.
+
+Background playback and the microphone controls below require Calls 1.6.0 or later.
+
+Marinara tries to play spoken replies while you're in another tab. If your browser pauses playback, return to the call tab and click or tap to resume.
+
+### Microphone controls
+
+Select the speaker button (**Character volume**). You’ll find these settings under **Microphone**.
+
+- Turn on **Push to talk** and hold the microphone button or the shortcut key while you speak. The default key is **V**. You can choose another letter.
+- Turn on **Pause mic during replies** to keep the microphone from picking up a character's voice. **Resume after** sets how long to wait before listening again, from 0 to 2 seconds. The default is 0.5 seconds.
+- With Local Whisper or provider-native input, turn on **Noise suppression** to reduce background sound. **End turn after silence** sets how long to wait for you to continue, from 1 to 10 seconds. The default is 3 seconds.
+
+Browser speech recognition controls its own timing. For system dictation, use your device's microphone controls.
 
 ### Soundboard
 
@@ -141,7 +155,7 @@ If it did not work: on a Lite build of Marinara you see "Local Whisper is disabl
 
 If Local Whisper struggles with your language or accent, send your voice to another speech-to-text server instead. Any server that accepts the OpenAI speech-to-text format (the `/audio/transcriptions` address) works, whether you run it yourself or use a service such as OpenAI or Groq.
 
-1. Open **Connections** and click the gear of the **Dictation** row in the **Jobs** box. The **Speech to text** server settings are there. They are hidden while Calls is not installed.
+1. Open **Connections** and click the gear beside **Dictation** on the **Jobs** page. The **Speech to text** server settings are there. They are hidden while Calls is not installed.
 2. Enter the **Server URL**, for example `http://localhost:8000/v1`.
 3. Enter an **API key** if the server needs one. It is saved encrypted and shown masked.
 4. Enter the **Model** name your server uses. Leave it empty to send `whisper-1`.

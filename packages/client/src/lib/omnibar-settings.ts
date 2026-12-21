@@ -6,16 +6,17 @@ import {
   type SettingsSectionId,
   type SettingsTabId,
 } from "./settings-registry";
+import { SM_UP_QUERY, matchesMediaQuery } from "../hooks/use-match-media";
 
 export type OmnibarSettingsDestination = {
   id: string;
   title: string;
   description: string;
-  /** `en.json` keys for a control's `title` and `description`; tabs and sections have none. */
+  /** Semantic `en.json` keys for localized destination text. */
   titleKey?: string;
   descriptionKey?: string;
   aliases: readonly string[];
-  /** Looser synonyms, scored below the label/alias match (O3). Controls only. */
+  /** Looser synonyms, scored below the label/alias match. Controls only. */
   keywords?: readonly string[];
   tab: SettingsTabId;
   sectionLabel: string;
@@ -58,19 +59,14 @@ let cachedDestinations: readonly OmnibarSettingsDestination[] | null = null;
  * is one and `useLocalizedUiText` for tabs and sections.
  */
 // The window-size sliders sit in sections hidden below `sm`, so on a phone their results would open nowhere.
-const WINDOW_SIZE_CONTROL_IDS = new Set([
-  "mari-window-height",
-  "mari-window-width",
-  "omnibar-window-height",
-  "omnibar-window-width",
-]);
+const WINDOW_SIZE_CONTROL_IDS = new Set(["omnibar-window-height", "omnibar-window-width"]);
 
 export function getOmnibarSettingsDestinations(): readonly OmnibarSettingsDestination[] {
   // The registry is static, so this is built once. The caller localizes the
   // strings, which is the only part that varies. The phone filter depends on the
   // viewport, so it is applied on every read, not baked into the cache.
   cachedDestinations ??= buildDestinations();
-  const phone = typeof window !== "undefined" && !window.matchMedia("(min-width: 640px)").matches;
+  const phone = typeof window !== "undefined" && !matchesMediaQuery(SM_UP_QUERY);
   return phone
     ? cachedDestinations.filter((destination) => !WINDOW_SIZE_CONTROL_IDS.has(destination.controlId ?? ""))
     : cachedDestinations;
@@ -95,6 +91,7 @@ function buildDestinations(): OmnibarSettingsDestination[] {
       id: `settings-section-detail:${section.id}`,
       title: section.label,
       description: section.description,
+      descriptionKey: section.descriptionKey,
       aliases: section.aliases,
       tab: section.tab,
       sectionLabel: SETTINGS_TABS.find((tab) => tab.id === section.tab)?.label ?? section.label,

@@ -6,6 +6,9 @@ review thread per confirmed defect and the **Dottore Review** commit status. Whe
 and he approves a head he found viable once its checks pass. Everything a maintainer sets lives in repository
 settings (**Settings → Secrets and variables → Actions**) and in `rules.json`; the code names no model and no provider.
 
+CodeRabbit reviews pull requests into staging first. Dottore reviews in its place while CodeRabbit is rate limited, and
+on request (see [CodeRabbit and Dottore](#coderabbit-and-dottore)).
+
 ## Files
 
 | File | What it is |
@@ -19,7 +22,7 @@ settings (**Settings → Secrets and variables → Actions**) and in `rules.json
 | `../workflows/dottore-review-command.yml` | Dispatcher for `/dottore` comments and the autofix tick box (`issue_comment`). |
 | `../workflows/dottore-review-auto.yml` | Dispatcher for pull request events (`pull_request_target`): Dottore's own repair pushes, and every event when `DOTTORE_AUTO_REVIEW` is `true`. |
 | `../workflows/dottore-review-approve.yml` | Dispatcher that re-tries the approval when a listed check workflow finishes on a discharged head. |
-| `../workflows/dottore-coderabbit-fallback.yml` | Sets the Dottore Review status from a CodeRabbit review when Dottore failed on a head (see [When Dottore is down](#when-dottore-is-down)). |
+| `../workflows/coderabbit-review-gate.yml` | Sets the Dottore Review status from CodeRabbit's review, asks Dottore to review while CodeRabbit is rate limited, and keeps CodeRabbit off pull requests into the default branch (see [CodeRabbit and Dottore](#coderabbit-and-dottore)). |
 
 The dispatchers read the event and call `gh workflow run` on the trusted workflow at the pull request's base ref; they
 check out and run no pull request code. The review job checks out the reviewer from the commit of the workflow file
@@ -119,7 +122,8 @@ variants), up to 1,000 characters. An issue with none of those sections shows th
   shares, one scout per share, and the scouts run at once, so the reading takes one scout's time. Code quotes the places
   into the bundle. A scout names no defect. A scout whose call fails after it has kept places ends with them; one
   that fails before is noted and its share keeps the code-built bundle.
-- **`finder`** makes one call with no tools on the bundle and claims defects at changed lines.
+- **`finder`** makes one call with no tools on the bundle and claims defects at changed lines; a packet whose reply
+  keeps thinking to its output cap is reviewed in two parts (see Role limits).
 - **`verify`** (the checker) judges the finder's claims, one call per file, with the bundle and the code around each
   candidate in view and a few reads for what is still out of reach. Only confirmed findings are published; a confirmed
   claim whose defect differs from its wording carries the finding text the checker wrote. A confirmation whose quoted
@@ -177,15 +181,17 @@ runner's own account of the change, and ends with a `Dottore-Autofix` trailer th
 
 A repair runs in two jobs after the review job:
 
-- **`fix`** checks out the head, gives the open threads to Claude Code (`claude -p`) with only file tools (read, edit,
-  write, search; no shell), none of the head's own Claude Code settings, hooks or MCP servers, on the small model (see
-  Models), and no GitHub write token. A patch containing the small model's key is discarded. Then, without the key, it
-  runs `autofix.validate` from the base branch's `rules.json`, such as `pnpm install --frozen-lockfile && pnpm check`.
-- **`push`** commits a patch that passed, with a `Dottore-Autofix:` trailer, and pushes it with the Dottore GitHub
-  App's token, because a push made with `GITHUB_TOKEN` starts no CI and no review. That push starts the next review,
-  whose repair check resolves the threads the code confirms. A patch that changed nothing, failed the checks, met a
-  branch that moved meanwhile, or was rejected by the push (one editing a workflow file, which the App's token cannot
-  push, so the repair is told not to) is reported in a comment instead, and so is any other failure of the push job.
+- **`fix`** checks out the head, gives the open threads to Claude Code (`claude -p`) with only file tools that reach
+  nothing outside the checkout (read, edit, write, search; no shell), none of the head's own Claude Code settings, hooks
+  or MCP servers, on the small model (see Models), and no GitHub write token. A patch containing the small model's key
+  in plain text is discarded. The job runs no code from the head, not even its checks: every secret a job names is in
+  that job's runner for all of its steps, and a run dispatched on the base branch saves caches in that branch's scope.
+  The pull request's own CI checks the repair after the push.
+- **`push`** commits the patch with a `Dottore-Autofix:` trailer and pushes it with the Dottore GitHub App's token,
+  because a push made with `GITHUB_TOKEN` starts no CI and no review. That push starts the pull request's CI and the
+  next review, whose repair check resolves the threads the code confirms. A repair that changed nothing, met a branch
+  that moved meanwhile, or was rejected by the push (one editing a workflow file, which the App's token cannot push,
+  so the repair is told not to) is reported in a comment instead, and so is any other failure of the push job.
 
 The App needs **Contents: Read and write** on the repository, installed there, with its ID and private key in the
 `DOTTORE_APP_ID` and `DOTTORE_APP_PRIVATE_KEY` secrets. A calling workflow passes both.
@@ -209,19 +215,43 @@ Allow GitHub Actions to create and approve pull requests**. Without that, the ap
 is unaffected. A repository that calls the shared workflow keeps its own copy of `dottore-review-approve.yml`, listing
 the workflows that report its required checks.
 
-## When Dottore is down
+## CodeRabbit and Dottore
 
-When Dottore cannot finish a review, the **Dottore Review** status on that head is a failure and the pull request
-cannot merge. If `/dottore` does not recover it, a Pasta-Devs owner or member comments `@coderabbitai review`
-(`@coderabbitai full review` when CodeRabbit already reviewed the pull request). When CodeRabbit's `CodeRabbit` check
-succeeds on the same head, `dottore-coderabbit-fallback.yml` sets **Dottore Review** to success, linked to that review.
-Only a request posted after the failure, by someone GitHub shows as the organization's owner or member, counts;
-collaborators and outside contributors ask a maintainer. It replaces only a failure:
-a Dottore pass or a head Dottore never tried is left alone, and a new push needs a new review. A `/dottore` run still in
-progress posts its own result when it ends, replacing the fallback; if that is another failure, ask again with
-`@coderabbitai full review`, since only a request after the newest failure counts. CodeRabbit's inline findings are
-review threads, which the ruleset requires resolved, as it does Dottore's. GitHub runs this `check_run` workflow only
-from the default branch.
+CodeRabbit reviews every ready pull request into staging, then each push to it, reading only the commits since its
+last review (`.coderabbit.yaml`). The **Dottore Review** status is the required review for either reviewer.
+`coderabbit-review-gate.yml` sets it from CodeRabbit's `CodeRabbit` check run on the pull request's current head:
+
+| CodeRabbit on the head | What the gate does |
+| --- | --- |
+| Finished its review | Sets **Dottore Review** to success, linked to that review. |
+| Rate limited, or skipped | Asks Dottore to review the head, from the last head either reviewer passed, and his review sets the status. A head that only merged staging in has nothing new, so he passes it without a model call. |
+| Failed | Nothing. |
+
+Dottore is not asked for a draft, a head that already passed, or a pull request he is already reviewing (unless that
+review failed). CodeRabbit skips a pull request whose description says `@coderabbitai ignore` anywhere, even in prose
+about the keyword, so Dottore reviews such a pull request into staging in its place. A skip also covers a branch cut before
+automatic reviews were turned on: CodeRabbit reads a member's `.coderabbit.yaml` from the pull request's head, so that
+branch still has them off until it merges staging. When Dottore cannot finish a review, he leaves a head CodeRabbit
+already passed as it is.
+
+A review's findings are review threads, which the ruleset requires resolved before the merge, whoever posted them.
+With `DOTTORE_AUTO_REVIEW` off, Dottore reviews only for the gate and on request.
+
+If no review sets the status, comment `@coderabbitai review`; it also passes a head with nothing new to review. An
+owner, member or collaborator can comment `/dottore` instead. If Dottore cannot finish the review he was
+asked for, ask CodeRabbit again once its rate limit resets: the comment says when.
+
+CodeRabbit reviews every pull request into the default branch, whatever its settings say, so the gate adds
+`@coderabbitai ignore` to the description of the ones main accepts: SpicyMarinara's staging promotion or `hotfix/*`
+branch from this repository. It runs when the pull request opens, so put the line in the description when you open a
+promotion or hotfix: CodeRabbit starts within seconds, before the gate can add it. A contributor's pull request opened
+into main by mistake gets no line, so it keeps its review once it is retargeted to staging. A pull request moved
+from main to staging gets a full Dottore review against staging and loses the line the gate added. A `@coderabbitai
+ignore` line you wrote yourself stays, so Dottore keeps reviewing its pushes; delete the line to have CodeRabbit review
+them again.
+
+GitHub runs `check_run` workflows only from the default branch, and `pull_request_target` ones from the base branch, so
+the gate runs from main's copy.
 
 ## Models
 
@@ -308,7 +338,7 @@ These are all of Dottore's repository variables, beside the model settings above
 | Variable | What it sets | Default | Read by |
 | --- | --- | --- | --- |
 | `DOTTORE_AUTO_REVIEW` | `true` reviews a pull request when it opens, is marked ready for review or gets a push (drafts wait until ready). Otherwise a review starts only on request; a repair Dottore pushes is still reviewed | off | the auto dispatcher |
-| `DOTTORE_BASE_REFS` | Comma-separated base branches whose pull requests get reviewed | `refactor,main,staging` | every dispatcher and the review job |
+| `DOTTORE_BASE_REFS` | Comma-separated base branches whose pull requests get reviewed | `refactor,main,staging`; `staging` for the CodeRabbit gate | every dispatcher, the review job and the CodeRabbit gate |
 | `DOTTORE_COST_LIMIT_USD` | Stop a review's model calls once it has spent this many dollars at the price table in `dottore_review.py`; `0` removes the limit | `1.00` | the review job |
 | `DOTTORE_CONCURRENCY` | Scout and checker calls run at once, up to 16; the finders always run all at once, up to 16 | `4` | the review job |
 | `DOTTORE_FINDERS` | Finder copies per packet, `1` or `2`; a second one starts a few seconds later and reuses the cache | `1` | the review job |
@@ -340,7 +370,6 @@ pull request cannot change the rules that examine it, and a repository that call
 | `severity_policy` | What each grade means, `blocking` to `nitpick`, sent to the models with the path rules. The prompt sets the same scale; keep the two in step. A missing test is a Proof Gap under pre-merge checks, not a graded finding. |
 | `repo_concerns` | Repository-wide rules that count as defects wherever a change touches them. |
 | `path_instructions` | A list of rules, each with a `name`, the path `prefixes` it applies to, the `guidance` documents whose headings go into the bundle's guidance index when a changed file matches, and the `checks` the models judge matching files against. `AGENTS.md` is always in the index. |
-| `autofix.validate` | The shell command the repair job runs on a patch before it is pushed, with a 25-minute limit; empty runs none. |
 
 ## Role limits
 
@@ -359,8 +388,15 @@ A role's `minutes` controls when it must submit and how long each call offered o
 progress, however late in the review it starts. A reply that keeps producing thinking, text or tool-input characters can finish past that time box;
 pings, empty deltas and block boundaries do not refresh the watchdog. Claude requests summarized thinking so that
 its progress is visible even on models that omit thinking text by default. A role offered no
-read tools whose reply runs into `max_tokens` is sent once more at the next lower effort (`max` → `xhigh` → `high` →
-`medium` → `low`) with a box of its own; at `low`, or with no effort set, the review fails instead. A reply that stops
+read tools whose reply runs into `max_tokens` is sent again at the next lower effort (`max` → `xhigh` → `high` →
+`medium` → `low`), and if that reply runs into it too, once more at `low`. A finder is not sent its whole packet at
+`low`, because its thinking grew with the changed code one call had to cover more than it fell with effort (#10876):
+in place of that resend, or after a cap at `low` or with no effort set, the packet's files are cut in two by changed
+lines, in path order, and two finders review one part each at `low` (or with no effort), at once, with the same
+bundle in view; the log names the parts. A packet with one changed file is sent whole at `low` as before. Each resend
+or part gets a box of its own and starts only before the role's deadline; a part due to start after it sends nothing
+and fails the review with the part named. A reply capped at `low`, with no effort set, or once the deadline has passed
+fails the review, and the error names the effort of the last reply and, for a finder part, the part. A reply that stops
 at the cap with no output tokens did not spend it: the gateway cut it off, so it is resent at the same effort after
 the transient-error waits (15 and 45 s), like an overloaded or dropped call, and then, because these come in bursts,
 after 90 and 120 s while the resent reply still has the role's whole `minutes` box before the role's deadline and the
@@ -373,6 +409,9 @@ came instead, with any error message they carry. When a review still fails, the 
 traceback, and the summary names an error that has no message by the file, line and function that raised it.
 On Claude, thinking counts inside `max_tokens`; the judging roles use 64000 so Opus 5.5 at extra-high effort has room
 for both thinking and its submission, following [Anthropic's migration guidance](https://platform.claude.com/docs/en/models/opus-5-5/migration-guide).
+Effort is the only control on thinking, and it guides the model without limiting it: Claude 4.7 and later reject a
+thinking budget (`budget_tokens`), and the OpenAI formats take only an effort. A Sonnet 5.5 finder's submission has
+taken at most about 8,200 output tokens, so a capped reply has spent nearly all of its 64000 on thinking.
 
 Other limits in `dottore_review.py`: a 30-minute review (`REVIEW_DEADLINE_SECONDS`), the last 8 minutes of it
 reserved for the checker, at most 20 candidates checked per review (`MAX_VERIFIED_CANDIDATES`), 3 submit attempts,
@@ -403,7 +442,11 @@ Marinara-Agents runs the same reviewer through a wrapper workflow that calls thi
 passes the same inputs, and passes its own four secrets. Moving to a newer reviewer is a one-line bump of that SHA.
 The calling repository also keeps:
 
-- byte copies of the three dispatcher workflows, with its own workflow list in `dottore-review-approve.yml`;
+- byte copies of the three dispatcher workflows, with its own workflow list in `dottore-review-approve.yml`, and of
+  `coderabbit-review-gate.yml`, on both staging and main;
+- the same `run-name` as `dottore-review.yml` in its wrapper, which the gate reads to see a review already running;
+- its own `.coderabbit.yaml` on staging, with `reviews.auto_review.enabled: true`, `auto_incremental_review: true` and
+  `base_branches: ["^staging$"]`;
 - its own `.github/dottore-review/rules.json`, read from its base branch;
 - its own model variables and secrets, the Dottore App installed there, and `contents: write` granted in the wrapper
   for the repair check.

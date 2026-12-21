@@ -363,6 +363,8 @@ assert.equal(
   const updatedEntries: Array<{ id: string; changes: Record<string, unknown> }> = [];
   const createdEntries: Array<Record<string, unknown>> = [];
   const lorebooksStore = {
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [
       {
         id: "existing-entry",
@@ -415,6 +417,8 @@ assert.equal(
   await assert.rejects(
     persistLorebookKeeperUpdates({
       lorebooksStore: {
+        withActiveSwipes: async <T>(entries: T[]) => entries,
+        readAgentLoreSwipeStates: async () => new Map(),
         listEntries: async () => {
           cancelledPersistence.abort();
           return [];
@@ -446,6 +450,8 @@ assert.equal(
       routedBooks.push(created);
       return created;
     },
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [],
     createEntry: async (input: Record<string, unknown>) => {
       routedEntries.push(input);

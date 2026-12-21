@@ -12,8 +12,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // the server. The export now streams one image at a time, so a server with a small heap exports ~64 MB galleries.
 // #8917: each image is also written as small base64 slices, never as one heap string of its own size; those strings
 // had pushed the old generation to this limit. The limit caps the old generation (young garbage is scavenged): the
-// loaded server holds ~88 MB and peaks near 100 MB while exporting, and the buffered control needs ~170 MB, so it OOMs.
-const HEAP_LIMIT_MB = 128;
+// loaded server holds ~100 MB and peaks at 109-119 MB while exporting, and the buffered control needs 192-208 MB, so it
+// OOMs. The limit sits midway so that neither side fails on a slow runner; recalibrate both numbers when the server grows.
+const HEAP_LIMIT_MB = 160;
 const IMAGE_COUNT = 16;
 const IMAGE_BYTES = 4 * 1024 * 1024;
 const role = process.env.NATIVE_EXPORT_ROLE;
@@ -159,6 +160,14 @@ let db = await getDB();
 const characters = createCharactersStorage(db);
 const characterGallery = createCharacterGalleryStorage(db);
 const personaGallery = createPersonaGalleryStorage(db);
+const { buildChatImageGenerationRecord, parseChatImageGenerationRecord } =
+  await import("../../packages/shared/dist/index.js");
+const galleryGeneration = buildChatImageGenerationRecord({
+  prompt: "generated gallery scene",
+  negativePrompt: "low quality",
+  connectionId: "image-connection",
+  seed: 98765,
+});
 const scratch: string[] = [];
 try {
   // ── Seed one character and one persona with ~64 MB galleries, a sprite and an avatar. ──
@@ -172,9 +181,24 @@ try {
   const twin = (await characters.create(characterDataSchema.parse({ name: "Big Export" })))!;
   const characterImages = await writeGallery("characters", character.id);
   scratch.push(characterImages.dir);
-  const firstImage = await characterGallery.create({ characterId: character.id, filePath: characterImages.paths[0]! });
+  const { createGalleryStorage } = await import("../../packages/server/src/services/storage/gallery.storage.js");
+  const legacySource = await createGalleryStorage(await getDB()).create({
+    chatId: "legacy-export-source",
+    filePath: characterImages.paths[0]!,
+    generation: galleryGeneration,
+  });
+  const firstImage = await characterGallery.create({
+    characterId: character.id,
+    filePath: characterImages.paths[0]!,
+    sourceChatImageId: legacySource!.id,
+  });
   for (const filePath of characterImages.paths.slice(1)) {
-    await characterGallery.create({ characterId: character.id, filePath, prompt: "gallery prompt" });
+    await characterGallery.create({
+      characterId: character.id,
+      filePath,
+      prompt: "gallery prompt",
+      generation: galleryGeneration,
+    });
   }
   const storedData = JSON.parse(character.data);
   await characters.update(character.id, {
@@ -192,10 +216,13 @@ try {
   };
   await writeFile(join(spriteDir, "catalog.json"), JSON.stringify(spriteCatalog));
 
-  const persona = (await characters.createPersona("Big Persona", "Large persona gallery"))!;
+  const persona = (await characters.createPersona({
+    persona: { name: "Big Persona", description: "Large persona gallery" },
+  }))!;
   const personaImages = await writeGallery("personas", persona.id);
   scratch.push(personaImages.dir);
-  for (const filePath of personaImages.paths) await personaGallery.create({ personaId: persona.id, filePath });
+  for (const filePath of personaImages.paths)
+    await personaGallery.create({ personaId: persona.id, filePath, generation: galleryGeneration });
   await closeDB();
 
   // ── Control: holding every image at once, as the old exporter did, does not fit the heap. ──
@@ -290,6 +317,7 @@ try {
     ["happy.png"],
   );
   assertGallery(characterExport.data.gallery);
+  assert.deepEqual(characterExport.data.gallery[0].generation, galleryGeneration);
   assert.deepEqual(
     characterExport.data.gallery
       .filter((item: { isCharacterSheet?: boolean }) => item.isCharacterSheet)
@@ -304,6 +332,7 @@ try {
   assert.deepEqual(personaExport.data.spriteCatalog, { version: 1, folders: [], sprites: {} });
   assert.deepEqual(Object.keys(personaExport.data).slice(-2), ["gallery", "metadata"]);
   assertGallery(personaExport.data.gallery);
+  assert.deepEqual(personaExport.data.gallery[0].generation, galleryGeneration);
 
   const characterZip = new AdmZip(exports.characterZip!);
   assert.deepEqual(
@@ -342,6 +371,11 @@ try {
     assert.equal(galleryRows.length, IMAGE_COUNT, "import restores every gallery image");
     const folder = exported.type === "marinara_character" ? "characters" : "personas";
     for (const row of galleryRows) {
+      assert.deepEqual(
+        parseChatImageGenerationRecord(row.generation),
+        galleryGeneration,
+        "native imports retain the independent generation request",
+      );
       const bytes = await readFile(join(dataDir, "gallery", row.filePath));
       const filename = row.filePath.split("/").pop()!;
       assert.equal(sha(bytes), imageHashes.get(filename), `${filename} imports with its bytes`);

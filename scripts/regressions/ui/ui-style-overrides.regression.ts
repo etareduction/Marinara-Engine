@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  contrastRatio,
   gradientStopsFromColor,
   hexAlpha,
   hexToHsv,
   hsvToHex,
   normalizeHexColor,
+  paintSrgbColor,
+  READABLE_TEXT_CONTRAST,
   withAlpha,
 } from "../../../packages/client/src/lib/css-colors.js";
 import { sanitizeAppCss } from "../../../packages/client/src/lib/theme-css.js";
@@ -252,6 +255,18 @@ assert.equal(withAlpha("#112233", 0), "#11223300");
 assert.equal(withAlpha("#112233", -1), "#11223300", "alpha is clamped");
 assert.equal(hexAlpha("#112233"), 1);
 assert.equal(withAlpha("#ff0000", hexAlpha("#11223366")), "#ff000066", "a palette pick keeps the current opacity");
+// The Whole app background becomes --background only where the theme's text reads on it (#9741).
+assert.equal(contrastRatio([255, 255, 255], [0, 0, 0]), 21);
+assert.ok(contrastRatio([13, 8, 48], [26, 26, 36]) < READABLE_TEXT_CONTRAST, "dark app background under Light text");
+assert.ok(contrastRatio([13, 8, 48], [204, 204, 204]) >= READABLE_TEXT_CONTRAST, "dark app background under Dark text");
+// Shell surfaces blend each computed color over the app background in code, not on a canvas (#9791).
+const halfRedOver = [132.5, 10, 15];
+assert.deepEqual(paintSrgbColor([10, 20, 30], "rgba(255, 0, 0, 0.5)"), halfRedOver);
+assert.deepEqual(paintSrgbColor([10, 20, 30], "color(srgb 1 0 0 / 0.5)"), halfRedOver, "color() channels are 0-1");
+assert.deepEqual(paintSrgbColor([10, 20, 30], "rgb(255, 0, 0)"), [255, 0, 0]);
+assert.deepEqual(paintSrgbColor([10, 20, 30], "rgba(0, 0, 0, 0)"), [10, 20, 30], "transparent paints nothing");
+// A hex color is never a computed value: App.tsx's hidden probe hands it over as color(srgb …).
+for (const unread of ["garbage", "#ff000080", ""]) assert.deepEqual(paintSrgbColor([10, 20, 30], unread), [10, 20, 30]);
 assert.equal(
   sanitizeAppCss(buildUiStyleOverridesCss({ "top-bar": { background: "#11223380" } })),
   ':root [data-component="TopBar"]{background:#11223380!important}',
@@ -356,17 +371,21 @@ assert.notEqual(serializeUiStyleOverride({ shadow: "soft" }), serializeUiStyleOv
       removeItem: (key: string) => stored.delete(key),
     },
   });
-  const { useUIStore } = await import("../../../packages/client/src/stores/ui.store.js");
+  const { useUIStore, migrateConvoGradient, pickPersistedUIState, pickSyncedSettings } =
+    await import("../../../packages/client/src/stores/ui.store.js");
   assert.equal(useUIStore.getState().appBackgroundColor, "url(wall.png)", "the migrate keeps what it cannot fold");
   assert.equal(useUIStore.getState().uiStyleOverrides.app, undefined);
 
   // Nothing else clears that leftover now, so each way of resetting or replacing the Whole app part does.
   const legacy = { appBackgroundColor: "url(wall.png)" };
-  const { saveUiStyleOverride, resetUiStyleOverrides, saveUiStylePreset, applyUiStylePreset } =
-    useUIStore.getState();
+  const { saveUiStyleOverride, resetUiStyleOverrides, saveUiStylePreset, applyUiStylePreset } = useUIStore.getState();
   useUIStore.setState(legacy);
   saveUiStyleOverride("app", { color: "#eeeeee" });
-  assert.equal(useUIStore.getState().appBackgroundColor, "url(wall.png)", "a Whole app edit without a background keeps it");
+  assert.equal(
+    useUIStore.getState().appBackgroundColor,
+    "url(wall.png)",
+    "a Whole app edit without a background keeps it",
+  );
   saveUiStyleOverride("app", null);
   assert.equal(useUIStore.getState().appBackgroundColor, "", "resetting Whole app clears it");
   useUIStore.setState(legacy);
@@ -382,6 +401,51 @@ assert.notEqual(serializeUiStyleOverride({ shadow: "soft" }), serializeUiStyleOv
   useUIStore.setState(legacy);
   applyUiStylePreset(useUIStore.getState().uiStylePresets[0]!.id);
   assert.equal(useUIStore.getState().appBackgroundColor, "", "Apply preset clears it");
+
+  // A gradient from before the per-theme settings can have just one customized stop.
+  stored.set(
+    UI_PERSISTENCE.name,
+    JSON.stringify({ state: { convoGradientFrom: "#112233" }, version: UI_PERSISTENCE.version }),
+  );
+  await useUIStore.persist.rehydrate();
+  assert.deepEqual(useUIStore.getState().convoGradient.dark, { from: "#112233", to: "#1c2133" });
+
+  const stock = { from: "#0a0a0e", to: "#1c2133" };
+  const updated = { from: "#121114", to: "#201f22" };
+  const light = { from: "#ddccff", to: "#f0e2ef" };
+  for (const dark of [stock, { ...stock, from: "#102030" }, { ...stock, to: "#405060" }]) {
+    const state = { convoGradient: { dark, light } };
+    stored.set(UI_PERSISTENCE.name, JSON.stringify({ state, version: UI_PERSISTENCE.version }));
+    await useUIStore.persist.rehydrate();
+    assert.deepEqual(useUIStore.getState().convoGradient.dark, dark === stock ? updated : dark);
+    assert.deepEqual(useUIStore.getState().convoGradient.light, light);
+  }
+
+  // Settings sync compares serialized defaults before it chooses between local and remote data.
+  const defaults = useUIStore.getInitialState().convoGradient;
+  const oldDefault = { convoGradient: { dark: stock, light: defaults.light } };
+  assert.equal(migrateConvoGradient(oldDefault), true);
+  assert.equal(JSON.stringify(oldDefault.convoGradient), JSON.stringify(defaults));
+
+  // Upgrade an old sync payload just once. The same colors chosen later are a user preference.
+  const remote = { convoGradient: { dark: stock, light } };
+  assert.equal(migrateConvoGradient(remote), true);
+  assert.deepEqual(remote.convoGradient.dark, updated);
+  assert.deepEqual(remote.convoGradient.light, light);
+  assert.equal(migrateConvoGradient(remote), false);
+  useUIStore.setState(remote);
+  const { setConvoGradientField } = useUIStore.getState();
+  setConvoGradientField("dark", "from", stock.from);
+  setConvoGradientField("dark", "to", stock.to);
+  const synced = structuredClone(pickSyncedSettings(useUIStore.getState()));
+  assert.equal(migrateConvoGradient(synced), false, "no sync rewrite for a reselected gradient");
+  assert.deepEqual(synced.convoGradient.dark, stock);
+  const saved = pickPersistedUIState(useUIStore.getState());
+  stored.set(UI_PERSISTENCE.name, JSON.stringify({ state: saved, version: UI_PERSISTENCE.version }));
+  useUIStore.setState(remote);
+  await useUIStore.persist.rehydrate();
+  assert.deepEqual(useUIStore.getState().convoGradient.dark, stock);
+  assert.deepEqual(useUIStore.getState().convoGradient.light, light);
 }
 
 console.info("UI style override regressions passed.");

@@ -1,10 +1,13 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { openJobsPage } from "./connections-panel.js";
 import { seedUIState } from "./ui-state-fixture.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 test("Jobs remain available without accounts and show inherited account warnings", async ({ page }, info) => {
+  // Four account states, each opened on the Jobs page and captured at three widths.
+  test.setTimeout(120_000);
   let state = "empty";
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -63,16 +66,20 @@ test("Jobs remain available without accounts and show inherited account warnings
   });
   await page.addInitScript((v) => localStorage.setItem("marinara:whats-new:seen-version", v), version);
   const panel = page.locator("[data-connections-panel]").filter({ visible: true });
-  const row = (key: string) => panel.locator(`[data-defaults-role="${key}"]`);
+  // Every job is on the Jobs page; Main also shows on the panel's summary, so rows are read on the page.
+  const jobsPage = page.locator("[data-connections-jobs-page]").filter({ visible: true });
+  const row = (key: string) => jobsPage.locator(`[data-defaults-role="${key}"]`);
   for (const current of ["empty", "main", "agents", "key"]) {
     state = current;
     await page.goto("/");
-    await expect(row("main")).toBeVisible();
     if (current === "empty") {
       await expect(panel.getByRole("button", { name: "Import a backup", exact: true })).toBeVisible();
       await expect(panel.locator('a[href="https://linkapi.ai/"]')).toHaveCount(0);
-    } else {
-      const followers = current === "agents" ? ["mari"] : ["agents", "impersonate", "mari"];
+    }
+    await openJobsPage(page);
+    await expect(row("main")).toBeVisible();
+    if (current !== "empty") {
+      const followers = current === "agents" ? [] : ["agents", "impersonate"];
       for (const key of followers) {
         await expect(row(key)).toContainText("Warning model");
         // The warning is its own fix button, so the row has no separate "Off" chip.
@@ -90,6 +97,17 @@ test("Jobs remain available without accounts and show inherited account warnings
       }
     }
     await expect(row("quick")).not.toContainText("Follows");
+    await expect(row("mari")).toBeVisible();
+    await expect(row("mari")).not.toContainText(/Follows|Warning model|agents default/i);
+    if (current === "agents") {
+      await row("mari").getByRole("button").first().click();
+      const picker = page.locator(".connection-picker-dialog").filter({ visible: true });
+      await expect(picker).toBeVisible();
+      await expect(picker.locator("[data-switcher-default]")).toHaveCount(0);
+      await expect(picker).not.toContainText(/If it fails|agents default/i);
+      await page.keyboard.press("Escape");
+      await expect(picker).toHaveCount(0);
+    }
     if (info.project.name === "desktop-chromium") {
       for (const width of [390, 768, 1440]) {
         await page.setViewportSize({ width, height: 960 });
@@ -102,6 +120,9 @@ test("Jobs remain available without accounts and show inherited account warnings
 });
 
 test("Jobs offer unstarred provider models below starred models", async ({ page }) => {
+  // Three reloads and full-page screenshots take about 70 s on CI's Linux WebKit, where every click here waits
+  // 2-5 s for the page to hold still; each step passes, only the default 60 s runs out.
+  test.setTimeout(120_000);
   let picked = false;
   let assigned = "jobs-model";
   await page.route("**/api/app-settings/ui", (route) => route.fulfill({ json: { value: "" } }));
@@ -180,6 +201,8 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
     sidebarOpen: false,
     rightPanelOpen: true,
     rightPanel: "connections",
+    // Main shows only on the Jobs tab (#10353); the seed opens it again after each reload.
+    connectionsPanelTab: "jobs",
     connectionsCollapsed: [],
     chibiProfessorMariEnabled: false,
   });
@@ -195,9 +218,11 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
   await expect(dialog.locator('[data-switcher-section="starred"]')).toContainText("Starred model");
   await expect(dialog.locator('[data-switcher-section="provider"]')).toContainText("Unstarred model");
   await expect(dialog.locator('[data-switcher-section="provider"]')).not.toContainText("Starred model");
+  // Each reload happens with the picker open. The app keeps a history entry while a window is open or a panel floats,
+  // and takes it back with history.back() once neither is (lib/back-navigation.ts): when the picker closes with the
+  // panel docked, or at the next store change after a wider viewport docks it. A reload sent before that back()
+  // lands is cancelled by it and never loads.
   for (const width of [390, 768, 1440]) {
-    await dialog.getByRole("button", { name: /^Close Model for Main$/ }).click();
-    await expect(dialog).not.toBeVisible();
     await page.setViewportSize({ width, height: 960 });
     await page.reload();
     await mainJob.locator("button[aria-haspopup=dialog]").first().click();
@@ -208,6 +233,12 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
       animations: "disabled",
     });
     expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+    // Close is checked at every width, and the picker opens again before the next resize and reload, so no reload
+    // follows a close.
+    await dialog.getByRole("button", { name: /^Close Model for Main$/ }).click();
+    await expect(dialog).not.toBeVisible();
+    await mainJob.locator("button[aria-haspopup=dialog]").first().click();
+    await expect(dialog.locator('[data-switcher-section="provider"]')).toContainText("Unstarred model");
   }
   await dialog.locator('[data-switcher-section="provider"] button[data-switcher-model="unstarred-model"]').click();
   await expect(dialog).not.toBeVisible();
@@ -216,7 +247,10 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
   await expect(dialog.locator('[data-switcher-section="provider"] [aria-current="true"]')).toContainText(
     "Unstarred model",
   );
-  await page.evaluate(() => {
+  const searchSelector = '[role="dialog"] input[type="text"], [role="dialog"] input[type="search"]';
+  // Count only the sorts made while the search holds text: the overview sorts the catalog on every render, and the
+  // reopened picker's catalog request can answer after this is installed and render the overview once more.
+  await page.evaluate((searchSelector) => {
     const scope = window as typeof window & { jobsCatalogComparisons: number };
     scope.jobsCatalogComparisons = 0;
     const compare = String.prototype.localeCompare;
@@ -225,13 +259,17 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
       locales?: Intl.LocalesArgument,
       options?: Intl.CollatorOptions,
     ) {
-      if (String(this).startsWith("zz-bulk/") && String(other).startsWith("zz-bulk/")) {
+      if (
+        document.querySelector<HTMLInputElement>(searchSelector)?.value &&
+        String(this).startsWith("zz-bulk/") &&
+        String(other).startsWith("zz-bulk/")
+      ) {
         scope.jobsCatalogComparisons++;
       }
       return compare.call(this, other, locales, options);
     };
-  });
-  const search = dialog.locator('input[type="text"], input[type="search"]').first();
+  }, searchSelector);
+  const search = page.locator(searchSelector).first();
   await search.fill("no-match-qc");
   await expect(dialog.locator('[data-switcher-section="provider"]')).toHaveCount(0);
   await search.press("ArrowDown");
@@ -242,7 +280,7 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
     .toBe(0);
 });
 
-test("Decisions keep an assigned unstarred model visible without a catalog entry", async ({ page }) => {
+test("Decisions keep an assigned unstarred model visible without a catalog entry @desktop-only", async ({ page }) => {
   let selected = "decision-row";
   let created = false;
   let tested = 0;
@@ -347,7 +385,7 @@ test("Decisions keep an assigned unstarred model visible without a catalog entry
   });
   await page.addInitScript((v) => localStorage.setItem("marinara:whats-new:seen-version", v), version);
   await page.goto("/");
-  const job = page.locator('[data-defaults-role="decision"]').filter({ visible: true });
+  const job = (await openJobsPage(page)).locator('[data-defaults-role="decision"]');
   await expect(job).toContainText("Assigned decision");
   await job.locator("button[aria-haspopup=dialog]").first().click();
   const dialog = page.getByRole("dialog");

@@ -1,10 +1,10 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import { seedUIState } from "./ui-state-fixture.js";
+import { ONE_THEME, seedUIState } from "./ui-state-fixture.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
-for (const theme of ["dark", "light"] as const)
+for (const theme of ONE_THEME)
   test(`Peek Prompt decision diagnostics (${theme})`, async ({ page, request }, testInfo) => {
     const ids: { character?: string; chat?: string; chatConnection?: string; preset?: string } = {};
     // No global setting is changed, so projects sharing a server cannot disturb each other:
@@ -62,7 +62,13 @@ for (const theme of ["dark", "light"] as const)
       await request.post(`/api/chats/${ids.chat}/messages`, { data: { role: "user", content: "Mira looks up." } });
 
       await page.route("**/api/app-settings/ui", (route) => route.fulfill({ json: { value: "" } }));
-      await seedUIState(page, { hasCompletedOnboarding: true, sidebarOpen: false, rightPanelOpen: false, theme });
+      await seedUIState(page, {
+        hasCompletedOnboarding: true,
+        sidebarOpen: false,
+        rightPanelOpen: false,
+        theme,
+        chatHelpSeenModes: ["conversation", "roleplay", "game"],
+      });
       await page.addInitScript((version) => localStorage.setItem("marinara:whats-new:seen-version", version), version);
       await page.addInitScript((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), ids.chat);
       await page.goto("/");

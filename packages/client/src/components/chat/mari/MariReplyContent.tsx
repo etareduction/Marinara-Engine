@@ -23,25 +23,27 @@ import { useTranslation as useUiTranslation } from "react-i18next";
 import { ProfessorMariAttachment, isProfessorMariImageAttachment } from "./mari-chat-helpers";
 import { WorkspaceToolCall } from "./mari-tool-presentation";
 import { Spinner } from "../../ui/Spinner";
+import { ComposerAttachmentViewer, type ComposerAttachmentViewing } from "../composer/ComposerAttachmentChips";
 
-/** While Mari streams, each new word mounts in its own span and blurs in; words already shown keep their key. */
-function renderStreamingInline(text: string, keyPrefix: string): ReactNode[] {
-  return renderCompactInline(text, keyPrefix).map((node, nodeIndex) =>
-    typeof node === "string"
-      ? node.split(/(\s+)/).map((word, wordIndex) =>
-          /\S/.test(word) ? (
-            <span key={`${keyPrefix}-${nodeIndex}-${wordIndex}`} className="mari-stream-word">
-              {word}
-            </span>
-          ) : (
-            word
-          ),
-        )
-      : node,
-  );
+/**
+ * Text cut off mid-write: a bold or code span she has opened but not closed yet is closed for her, so it shows
+ * as bold (or code) from its first word instead of raw asterisks that snap to bold
+ * when the closing marker arrives. An open code fence is closed too, so its lines stream inside the code box.
+ */
+export function closeStreamingMarkers(text: string): string {
+  if ((text.match(/^\s*```/gm) ?? []).length % 2) return `${text}\n\`\`\``;
+  // A lone `*` at the very end is the first half of `**`; wait for the other half.
+  let out = /[^*]\*$/.test(text) ? text.slice(0, -1) : text;
+  const tail = out.slice(out.lastIndexOf("\n") + 1);
+  if ((tail.match(/`/g) ?? []).length % 2) return `${out}\``;
+  if ((tail.replace(/`[^`]*`/g, "").match(/\*\*/g) ?? []).length % 2) {
+    // Just opened, nothing inside yet: leave it out until a word follows.
+    out = /\*\*\s*$/.test(out) ? out.replace(/\*\*\s*$/, "") : `${out.trimEnd()}**`;
+  }
+  return out;
 }
 
-/** Slice 72: a name in her answer that opens its record (it replaces the reference cards under the answer). */
+/** A name in her answer that opens its record (it replaces the reference cards under the answer). */
 type MariReplyLink = {
   resource: MariReferencedResource;
   term: string;
@@ -203,8 +205,9 @@ export const CompactMarkdown = memo(function CompactMarkdown({
   referenceTokens,
 }: {
   content: string;
+  /** Still being written: a caret leads the words and half-written bold/code shows as it will end up. */
   streaming?: boolean;
-  /** Slice 72: names to turn into links (a finished answer only). */
+  /** Names to turn into links (a finished answer only). */
   links?: readonly MariReplyLink[];
   onOpenLink?: (resource: MariReferencedResource) => void;
   /** Your `@` tokens in a sent message, marked as they were in the composer. */
@@ -214,7 +217,9 @@ export const CompactMarkdown = memo(function CompactMarkdown({
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const rendered = useMemo(() => {
     if (!trimmed) return null;
-    if (streaming) return renderMarkdownBlocks(trimmed, renderStreamingInline, "home-mari");
+    // No per-word spans or fades: re-rendering a span per word every frame halved the frame rate on a
+    // 4x-throttled CPU, and the whole answer blurred in again when it replaced her draft.
+    if (streaming) return renderMarkdownBlocks(closeStreamingMarkers(trimmed), renderCompactInline, "home-mari");
     if (referenceTokens?.length) {
       return renderMarkdownBlocks(
         trimmed,
@@ -328,7 +333,7 @@ export function ProfessorMariAttachedFiles({
   );
 }
 
-/** R11: files ride in the composer's top row as chips (thumbnail or file icon, name, ×), before "Aware of". */
+/** Files ride in the composer's top row as chips (thumbnail or file icon, name, ×), before "Aware of". */
 export function ProfessorMariAttachmentPreviews({
   attachments,
   isReading,
@@ -339,16 +344,29 @@ export function ProfessorMariAttachmentPreviews({
   onRemove: (index: number) => void;
 }) {
   const { t: localizeUi } = useUiTranslation();
+  // #10545: a picture chip opens the chat composers' picture viewer; her chips keep their pill look.
+  const [viewing, setViewing] = useState<ComposerAttachmentViewing | null>(null);
   return (
     <>
       {attachments.map((attachment, index) => (
         <span key={`${attachment.name}-${index}`} className="mari-composer-chip" title={attachment.name}>
           {isProfessorMariImageAttachment(attachment) ? (
-            <img src={attachment.data} alt="" className="mari-composer-chip__thumb" draggable={false} />
+            <button
+              type="button"
+              onClick={() => setViewing({ index, openedAt: new Date().toISOString() })}
+              className="mari-composer-chip__open"
+              aria-label={localizeUi("chat.input.viewAttachment", { name: attachment.name })}
+              title={localizeUi("chat.input.viewAttachment", { name: attachment.name })}
+            >
+              <img src={attachment.data} alt="" className="mari-composer-chip__thumb" draggable={false} />
+              <span className="mari-composer-chip__text">{attachment.name}</span>
+            </button>
           ) : (
-            <FileText aria-hidden="true" />
+            <>
+              <FileText aria-hidden="true" />
+              <span className="mari-composer-chip__text">{attachment.name}</span>
+            </>
           )}
-          <span className="mari-composer-chip__text">{attachment.name}</span>
           <button
             type="button"
             onClick={() => onRemove(index)}
@@ -366,6 +384,7 @@ export function ProfessorMariAttachmentPreviews({
           <span className="mari-composer-chip__text">{localizeUi("ui.chat.chatinput.readingFile")}</span>
         </span>
       ) : null}
+      <ComposerAttachmentViewer attachments={attachments} viewing={viewing} onClose={() => setViewing(null)} overMari />
     </>
   );
 }
@@ -386,9 +405,14 @@ export function MariReasoningPanel({
   const lines = thinking.trim().split(/\n+/);
   const lineCount = Math.max(1, lines.length);
   const latestThought = lines.at(-1)?.trim() ?? "";
+  // The thought text mounts the first time the panel is opened (see LazyDetails in MariWorkTimeline).
+  const [opened, setOpened] = useState(Boolean(forceOpen));
   return (
     <details
       open={forceOpen || undefined}
+      onToggle={(event) => {
+        if (event.currentTarget.open) setOpened(true);
+      }}
       className="mari-reasoning-panel group text-[0.8125rem] text-[var(--muted-foreground)]"
       data-live={live ? "true" : "false"}
     >
@@ -429,14 +453,16 @@ export function MariReasoningPanel({
           aria-hidden="true"
         />
       </summary>
-      <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words py-1 pl-5 text-[0.6875rem] italic leading-relaxed text-[var(--muted-foreground)]">
-        {thinking.trimEnd()}
-      </pre>
+      {opened ? (
+        <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words py-1 pl-5 text-[0.6875rem] italic leading-relaxed text-[var(--muted-foreground)]">
+          {thinking.trimEnd()}
+        </pre>
+      ) : null}
     </details>
   );
 }
 
-/** Slice 72: a record's face beside its name (a step, a phase, a reply link): its avatar, else its initial. */
+/** A record's face beside its name (a step, a phase, a reply link): its avatar, else its initial. */
 export function MariFace({
   type,
   name,

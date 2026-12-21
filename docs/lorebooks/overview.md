@@ -98,13 +98,36 @@ Below the buttons:
 
 - **Search lorebooks** filters by name, description, linked character or persona names, and tags.
 - **Sort order** offers **Manual order**, **A-Z**, **Z-A**, **Newest**, **Oldest**, **Most tokens** and **Fewest tokens**. The size sorts use the estimated size of all of a lorebook's entries, disabled ones included, which each row also shows. With **Manual order**, drag lorebooks into place, or use <kbd>Alt</kbd>+<kbd>Up</kbd> and <kbd>Alt</kbd>+<kbd>Down</kbd>.
-- **New Folder** makes a library folder. Drag a lorebook onto it. On a phone, hold the lorebook, then drag. These folders are separate from the entry folders inside a lorebook.
+- **New Folder** makes a library folder. Drag a lorebook onto it. On a phone, hold the lorebook, then drag. These folders are separate from the entry folders inside a lorebook. Folders can hold folders: see [Folders inside folders](../characters/library-organization.md#folders-inside-folders).
 
 Each row has **Copy** (duplicates the lorebook) and **Delete** buttons. They appear when you hover over the row, and are always visible on mobile. A lorebook that is turned off shows an **OFF** badge. Click the picture to upload or replace it.
+
+### Float the Lorebooks panel (computer)
+
+Click **Float Lorebooks** in the panel's header (the picture-in-picture button), or pull the header firmly, to open the panel in its own window beside your work. Stretched wide, the list shows its rows in two columns, and three in a very wide window. Moving, docking and closing work as for Settings: see [Float a panel beside your work](../settings/settings-overview.md#float-a-panel-beside-your-work-computer).
 
 ### Categories
 
 A category is a label for your library. It does not change when the lorebook activates. The tabs are **All**, **Active** (lorebooks relevant to the open chat), **World**, **Character**, **NPC**, **Spellbook** and **Other**. You can change a lorebook's category on its **Overview** tab, where **Other** is called **Uncategorized**.
+
+### Save a lorebook set
+
+A lorebook set is a named group of lorebooks that you use together, such as the lorebooks for one setting. You pick the whole group at once instead of each lorebook. A set points to your lorebooks and does not copy them.
+
+1. In the **Lorebooks** panel, click **New set**. The new set opens under **Lorebook Sets**.
+2. Type a name in **Set name**.
+3. Click **Choose lorebooks** and tick the lorebooks for the set. Each change saves by itself.
+
+To edit a set later, click it under **Lorebook Sets**. Its **Delete set** button removes the set, and its lorebooks stay in your library. A lorebook you delete leaves every set.
+
+Pick a set in **Use a saved set**, above **Choose lorebooks**. The field appears once you have a set, in these places:
+
+- The **Attach Lorebooks** step of a new roleplay.
+- An agent's fixed source lorebooks, such as Knowledge Router's. See [Knowledge Sources: Retrieval and Router Agents](../agents/knowledge-sources.md#choose-the-sources).
+
+Picking a set replaces the lorebooks picked there. You can then add or remove lorebooks for that chat or agent, and the saved set does not change.
+
+To turn single entries on or off in one chat, open **Chat Settings → Lorebooks** and click the pencil icon (**Edit lorebook entries**) next to a lorebook. Each entry's switch there changes only that chat. Other edits there change the lorebook itself.
 
 ## Related guides
 

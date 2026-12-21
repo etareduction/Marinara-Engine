@@ -1,5 +1,5 @@
 /**
- * Slice 74: the change receipt. When Professor Mari applies a change, the server keeps a small record of
+ * The change receipt. When Professor Mari applies a change, the server keeps a small record of
  * it on her message - per field a short before/after excerpt or the names a list gained and lost, her
  * reason, the undo deadline - so the card under her answer stays full after Keep, Undo or a reload. The
  * undo record holds the whole rows but is deleted on Keep / Undo; this record is what survives.
@@ -10,13 +10,18 @@ import type {
   MariDbRowChange,
   MariWorkspaceActionResult,
 } from "../types/professor-mari-workspace.js";
+import { isJsonRecord } from "./json-record.js";
 
 export const MARI_RECEIPT_LIMITS = {
   // ponytail: per-record caps keep a message extra under ~60 KB per record; raise if users hit them.
   /** Fields per record. */
   changes: 40,
-  /** Characters per side of a text excerpt. */
+  /** Characters per side of a text excerpt, when the whole text is not kept. */
   text: 600,
+  /** Characters per side kept whole, so the card can show the full old and new text. */
+  fullText: 8000,
+  /** Characters of whole text (both sides, every field and entry) one record keeps; past it, excerpts. */
+  recordText: 24000,
   /** Characters of a switch, enum or number. */
   value: 40,
   /** Names per list group (added / edited / removed), and entries per list's items. */
@@ -25,7 +30,7 @@ export const MARI_RECEIPT_LIMITS = {
   nestedKeys: 12,
   /** Characters per list name. */
   name: 60,
-  /** Characters of a lorebook entry's text, shown under its name. */
+  /** Characters of a lorebook entry's text, shown under its name, when the whole text is not kept. */
   entryText: 300,
   /** Records per message. */
   records: 12,
@@ -52,10 +57,6 @@ const FIELD_ORDER = [
   "keys",
 ];
 const NOISE_FIELDS = new Set(["id", "createdAt", "updatedAt", "created_at", "updated_at", "embedding"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function clip(text: string, max: number): string {
   const flat = text.replace(/\s+/gu, " ").trim();
@@ -95,6 +96,18 @@ export function excerptTextPair(before: string, after: string, max: number = MAR
   return { before: cut(before), after: cut(after) };
 }
 
+// The whole-text allowance of the record being built. buildMariChangeExcerpts is synchronous and sets it
+// for its own call, so one record's long fields cannot crowd out another's.
+let wholeTextLeft = 0;
+
+/** Keep both sides whole when they fit the record's allowance; `false` means use excerpts. */
+function takeWholeText(...texts: string[]): boolean {
+  const size = texts.reduce((sum, text) => sum + text.length, 0);
+  if (texts.some((text) => text.length > MARI_RECEIPT_LIMITS.fullText) || size > wholeTextLeft) return false;
+  wholeTextLeft -= size;
+  return true;
+}
+
 function isJsonText(value: string): boolean {
   if (!/^\s*[[{]/u.test(value)) return false;
   try {
@@ -106,7 +119,7 @@ function isJsonText(value: string): boolean {
 
 function itemKey(item: unknown): string {
   if (typeof item === "string") return item;
-  if (isRecord(item)) {
+  if (isJsonRecord(item)) {
     const id = item.id ?? item.uid ?? item.name ?? item.comment;
     if (typeof id === "string" || typeof id === "number") return String(id);
   }
@@ -115,9 +128,10 @@ function itemKey(item: unknown): string {
 
 function itemName(item: unknown): string {
   if (typeof item === "string") return clip(item, 40);
-  if (isRecord(item)) {
+  if (isJsonRecord(item)) {
     const keys = Array.isArray(item.keys) ? item.keys : Array.isArray(item.key) ? item.key : [];
-    for (const value of [item.name, item.comment, item.title, keys[0], item.content]) {
+    // A Card Field Alternative has only an optional label, then its text.
+    for (const value of [item.name, item.comment, item.title, item.label, keys[0], item.content, item.value]) {
       if (typeof value === "string" && value.trim()) return clip(value, MARI_RECEIPT_LIMITS.name);
     }
   }
@@ -144,17 +158,44 @@ function listExcerpt(
   };
 }
 
-/** A lorebook entry's keys and text, so the card shows what the entry does, not only its name. */
-function itemDetail(item: unknown): MariChangeListItem {
+/**
+ * A lorebook entry's (or preset section's) keys and text, so the card shows what the entry does, not only
+ * its name. An edited entry also keeps its old text, so the card can show what changed in it.
+ */
+function itemDetail(item: unknown, previous?: unknown): MariChangeListItem {
   const name = itemName(item);
-  if (!isRecord(item)) return { name };
+  if (!isJsonRecord(item)) return { name };
+  const content = typeof item.content === "string" ? item.content : "";
+  const oldContent = isJsonRecord(previous) && typeof previous.content === "string" ? previous.content : undefined;
+  const edited = oldContent !== undefined && oldContent !== content;
   const rawKeys = Array.isArray(item.keys) ? item.keys : Array.isArray(item.key) ? item.key : [];
   const keys = rawKeys
     .filter((key): key is string => typeof key === "string" && key.trim() !== "")
     .slice(0, MARI_RECEIPT_LIMITS.names)
     .map((key) => clip(key, MARI_RECEIPT_LIMITS.name));
-  const text = typeof item.content === "string" ? clip(item.content, MARI_RECEIPT_LIMITS.entryText) : "";
-  return { name, ...(keys.length ? { keys } : {}), ...(text ? { text } : {}) };
+  const whole = content || edited ? takeWholeText(content, edited ? oldContent : "") : false;
+  // `full` marks text longer than an excerpt; short text is whole either way and keeps the older shape.
+  const long = (...texts: string[]) => texts.some((text) => text.length > MARI_RECEIPT_LIMITS.entryText);
+  if (edited && whole) {
+    return {
+      name,
+      ...(keys.length ? { keys } : {}),
+      text: content,
+      before: oldContent,
+      ...(long(content, oldContent) ? { full: true as const } : {}),
+    };
+  }
+  if (edited) {
+    const pair = excerptTextPair(oldContent, content, MARI_RECEIPT_LIMITS.entryText);
+    return { name, ...(keys.length ? { keys } : {}), ...(pair.after ? { text: pair.after } : {}), before: pair.before };
+  }
+  const text = whole && long(content) ? content : content ? clip(content, MARI_RECEIPT_LIMITS.entryText) : "";
+  return {
+    name,
+    ...(keys.length ? { keys } : {}),
+    ...(text ? { text } : {}),
+    ...(whole && long(content) ? { full: true as const } : {}),
+  };
 }
 
 function diffList(field: string, before: unknown[], after: unknown[]) {
@@ -168,7 +209,7 @@ function diffList(field: string, before: unknown[], after: unknown[]) {
     if (!old.has(key)) added.push(itemName(item));
     else if (JSON.stringify(old.get(key)) !== JSON.stringify(item)) edited.push(itemName(item));
     else continue;
-    items.push(itemDetail(item));
+    items.push(itemDetail(item, old.get(key)));
   }
   for (const [key, item] of old) if (!now.has(key)) removed.push(itemName(item));
   return listExcerpt(field, added, edited, removed, items);
@@ -176,7 +217,7 @@ function diffList(field: string, before: unknown[], after: unknown[]) {
 
 /** A list held in an object (a character's lorebook: `{ entries: [...] }`). */
 function entriesOf(value: unknown): unknown[] | null {
-  return isRecord(value) && Array.isArray(value.entries) ? value.entries : null;
+  return isJsonRecord(value) && Array.isArray(value.entries) ? value.entries : null;
 }
 
 /** JSON text (an extensions blob) reads as the object it holds; other text stays text. */
@@ -189,6 +230,12 @@ function primitiveExcerpt(field: string, before: unknown, after: unknown): MariC
   if (typeof before === "string" || typeof after === "string") {
     const oldText = typeof before === "string" ? before : before == null ? "" : String(before);
     const newText = typeof after === "string" ? after : after == null ? "" : String(after);
+    const long = oldText.length > MARI_RECEIPT_LIMITS.text || newText.length > MARI_RECEIPT_LIMITS.text;
+    // Text that fits an excerpt is whole either way and keeps the older shape; longer text is kept whole
+    // while the record's allowance lasts.
+    if (long && takeWholeText(oldText, newText)) {
+      return { field, kind: "text", before: oldText, after: newText, full: true };
+    }
     return { field, kind: "text", ...excerptTextPair(oldText, newText) };
   }
   const show = (value: unknown) => clip(value == null ? "" : String(value), MARI_RECEIPT_LIMITS.value);
@@ -203,7 +250,8 @@ function onboardingFacts(
   after: unknown,
 ): { enabled: boolean; personaQuestions: number; characterQuestions: number } | undefined {
   if (after === undefined || after === null) return { enabled: false, personaQuestions: 0, characterQuestions: 0 };
-  if (!isRecord(after) || (!Array.isArray(after.variables) && !Array.isArray(after.cardVariables))) return undefined;
+  if (!isJsonRecord(after) || (!Array.isArray(after.variables) && !Array.isArray(after.cardVariables)))
+    return undefined;
   const questions = (key: string) => (Array.isArray(after[key]) ? after[key].length : 0);
   return {
     enabled: after.enabled === true,
@@ -218,8 +266,8 @@ function onboardingFacts(
  */
 function nestedExcerpt(field: string, before: unknown, after: unknown): Extract<MariChangeExcerpt, { kind: "nested" }> {
   const onboarding = field === "extensions.onboarding" ? onboardingFacts(after) : undefined;
-  const oldObject = isRecord(before) ? before : {};
-  const newObject = isRecord(after) ? after : {};
+  const oldObject = isJsonRecord(before) ? before : {};
+  const newObject = isJsonRecord(after) ? after : {};
   // A key empty on both sides says nothing: a written onboarding's untouched prose fields must not
   // read as changed just because the whole object is new.
   const empty = (value: unknown) =>
@@ -227,7 +275,7 @@ function nestedExcerpt(field: string, before: unknown, after: unknown): Extract<
     value === null ||
     value === "" ||
     (Array.isArray(value) && value.length === 0) ||
-    (isRecord(value) && Object.keys(value).length === 0);
+    (isJsonRecord(value) && Object.keys(value).length === 0);
   const changed = [...new Set([...Object.keys(oldObject), ...Object.keys(newObject)])]
     .filter((key) => !NOISE_FIELDS.has(key))
     .filter((key) => !(empty(oldObject[key]) && empty(newObject[key])))
@@ -266,15 +314,15 @@ function fieldExcerpts(
     const list = diffList(field, Array.isArray(before) ? before : [], Array.isArray(after) ? after : []);
     return list ? [list] : [];
   }
-  if (isRecord(before) || isRecord(after)) {
+  if (isJsonRecord(before) || isJsonRecord(after)) {
     const oldEntries = entriesOf(before);
     const newEntries = entriesOf(after);
     if (oldEntries || newEntries) {
       const list = diffList(field, oldEntries ?? [], newEntries ?? []);
       return list ? [list] : [];
     }
-    const oldObject = isRecord(before) ? before : {};
-    const newObject = isRecord(after) ? after : {};
+    const oldObject = isJsonRecord(before) ? before : {};
+    const newObject = isJsonRecord(after) ? after : {};
     const excerpts: MariChangeExcerpt[] = [];
     for (const key of new Set([...Object.keys(oldObject), ...Object.keys(newObject)])) {
       const nestedBefore = oldObject[key];
@@ -288,7 +336,7 @@ function fieldExcerpts(
         );
         if (list) excerpts.push(list);
         else undrawn.count += 1;
-      } else if (isRecord(nestedBefore) || isRecord(nestedAfter)) {
+      } else if (isJsonRecord(nestedBefore) || isJsonRecord(nestedAfter)) {
         const nested = nestedExcerpt(`${field}.${key}`, nestedBefore, nestedAfter);
         // Only noisy keys changed inside it (an id): nothing to draw, but the change still counts.
         if (nested.count === 0 && !nested.onboarding) undrawn.count += 1;
@@ -304,7 +352,7 @@ function fieldExcerpts(
 
 function rowFields(row: Record<string, unknown> | null | undefined, nested: boolean) {
   if (!row) return null;
-  return nested && isRecord(row.data) ? row.data : row;
+  return nested && isJsonRecord(row.data) ? row.data : row;
 }
 
 /**
@@ -316,11 +364,12 @@ export function buildMariChangeExcerpts(input: {
   direct?: MariDbRowChange | null;
   children?: ReadonlyArray<{ field: string; change: MariDbRowChange }>;
 }): { changes: MariChangeExcerpt[]; moreChanges: number } {
+  wholeTextLeft = MARI_RECEIPT_LIMITS.recordText;
   const changes: MariChangeExcerpt[] = [];
   let unshown = 0;
   const direct = input.direct;
   if (direct?.after) {
-    const nested = isRecord(direct.after.data);
+    const nested = isJsonRecord(direct.after.data);
     const before = rowFields(direct.before, nested);
     const after = rowFields(direct.after, nested) ?? {};
     const keys = Object.keys(after)
@@ -350,7 +399,8 @@ export function buildMariChangeExcerpts(input: {
     if (change.action === "insert") list.added.push(name);
     else if (change.action === "delete") list.removed.push(name);
     else list.edited.push(name);
-    if (change.action !== "delete") list.items.push(itemDetail(row));
+    if (change.action !== "delete")
+      list.items.push(itemDetail(row, change.action === "insert" ? undefined : change.before));
   }
   for (const [field, list] of lists) {
     const excerpt = listExcerpt(field, list.added, list.edited, list.removed, list.items);
@@ -371,6 +421,57 @@ export function mariReceiptReviewIds(result: Pick<MariWorkspaceActionResult, "re
   return result.reviewIds?.length ? result.reviewIds : result.reviewId ? [result.reviewId] : [];
 }
 
+/**
+ * One item per entry: an entry edited twice in a run shows once, from the text the run found to the text
+ * it left. An entry added earlier in the run (no old text) keeps the later item as it is.
+ */
+function mergeListItems(older: MariChangeListItem[], newer: MariChangeListItem[]): MariChangeListItem[] {
+  const byName = new Map(older.map((item) => [item.name, item]));
+  for (const next of newer) {
+    const prev = byName.get(next.name);
+    // Without old text from earlier in the run (an entry added in it), the later item stands as it is. A later
+    // keys-only edit has no old text of its own; the entry still starts from where the run found it.
+    if (prev?.before === undefined) {
+      byName.set(next.name, next);
+      continue;
+    }
+    const { full: _full, before: _before, ...rest } = next;
+    const long = [prev.before, next.text ?? ""].some((text) => text.length > MARI_RECEIPT_LIMITS.entryText);
+    byName.set(next.name, { ...rest, before: prev.before, ...(prev.full && next.full && long ? { full: true } : {}) });
+  }
+  return [...byName.values()];
+}
+
+/**
+ * A merged record holds the whole text of every command in its run; it keeps the same allowance as one
+ * command's record. Past it, the later fields and entries fall back to excerpts.
+ */
+function fitWholeText(changes: MariChangeExcerpt[]): MariChangeExcerpt[] {
+  let left = MARI_RECEIPT_LIMITS.recordText;
+  const fits = (...texts: string[]) => {
+    const size = texts.reduce((sum, text) => sum + text.length, 0);
+    if (size > left) return false;
+    left -= size;
+    return true;
+  };
+  return changes.map((change) => {
+    if (change.kind === "text" && change.full) {
+      if (fits(change.before, change.after)) return change;
+      const { full: _full, ...rest } = change;
+      return { ...rest, ...excerptTextPair(change.before, change.after) };
+    }
+    if (change.kind !== "list" || !change.items?.some((item) => item.full)) return change;
+    const items = change.items.map((item): MariChangeListItem => {
+      if (!item.full || fits(item.before ?? "", item.text ?? "")) return item;
+      const { full: _full, ...rest } = item;
+      if (item.before === undefined) return { ...rest, text: clip(item.text ?? "", MARI_RECEIPT_LIMITS.entryText) };
+      const pair = excerptTextPair(item.before, item.text ?? "", MARI_RECEIPT_LIMITS.entryText);
+      return { ...rest, text: pair.after, before: pair.before };
+    });
+    return { ...change, items };
+  });
+}
+
 function mergeExcerpts(older: MariChangeExcerpt[], newer: MariChangeExcerpt[]): MariChangeExcerpt[] {
   const merged = [...older];
   for (const next of newer) {
@@ -384,8 +485,7 @@ function mergeExcerpts(older: MariChangeExcerpt[], newer: MariChangeExcerpt[]): 
         added,
         [...prev.edited, ...next.edited].filter((name) => !added.includes(name)),
         [...prev.removed, ...next.removed],
-        // One item per entry: an entry edited twice in a run shows once, as the later edit left it.
-        [...new Map([...(prev.items ?? []), ...(next.items ?? [])].map((item) => [item.name, item])).values()],
+        mergeListItems(prev.items ?? [], next.items ?? []),
       );
       if (listed) {
         merged[index] = {
@@ -404,7 +504,9 @@ function mergeExcerpts(older: MariChangeExcerpt[], newer: MariChangeExcerpt[]): 
       merged[index] = { ...next, keys, count: Math.max(prev.count, next.count, keys.length) };
     } else if (prev.kind !== "list" && prev.kind !== "nested" && next.kind !== "list" && next.kind !== "nested") {
       // First before, last after: the field from where the run found it to where it left it.
-      merged[index] = { ...prev, after: next.after };
+      const { full: _full, ...rest } = prev as Extract<MariChangeExcerpt, { kind: "text" }>;
+      const whole = prev.kind === "text" && next.kind === "text" && prev.full && next.full;
+      merged[index] = { ...rest, after: next.after, ...(whole ? { full: true } : {}) } as MariChangeExcerpt;
     }
   }
   return merged;
@@ -426,7 +528,9 @@ export function mergeMariActionResults(results: readonly MariWorkspaceActionResu
     const reviewIds = [...new Set([...mariReceiptReviewIds(prev), ...mariReceiptReviewIds(result)])];
     const changes =
       prev.changes || result.changes ? mergeExcerpts(prev.changes ?? [], result.changes ?? []) : undefined;
-    const capped = changes ? capChanges(changes, (prev.moreChanges ?? 0) + (result.moreChanges ?? 0)) : null;
+    const capped = changes
+      ? capChanges(fitWholeText(changes), (prev.moreChanges ?? 0) + (result.moreChanges ?? 0))
+      : null;
     const undoUntil = [prev.undoUntil, result.undoUntil].filter((value): value is string => !!value).sort()[0];
     const { outcome: _outcome, moreChanges: _more, ...base } = prev;
     const merged: MariWorkspaceActionResult = {
@@ -458,7 +562,7 @@ export function withMariReceiptOutcome(
   if (!Array.isArray(results)) return null;
   let found = false;
   const next = results.map((result) => {
-    if (!isRecord(result)) return result;
+    if (!isJsonRecord(result)) return result;
     const ids = mariReceiptReviewIds(result as { reviewId?: string; reviewIds?: string[] });
     if (!ids.includes(reviewId)) return result;
     found = true;

@@ -308,7 +308,10 @@ const parameterized = [
       .map((command) => [command.name, command]),
   ).values(),
 ];
-assert.equal(parameterized.length, 17);
+// The commands before /dm keep their count; /dm (#10937) and the fork's /rewrite are checked on their own.
+assert.equal(parameterized.filter((command) => command.name !== "dm" && command.name !== "rewrite").length, 20);
+assert.ok(parameterized.some((command) => command.name === "dm"));
+assert.ok(parameterized.some((command) => command.name === "rewrite"));
 for (const command of parameterized) {
   assert.equal(english[`ui.chat.slash.usage.${command.name}`], command.usage);
   assert.equal(getSlashCommandUsage(command, translate), command.usage);

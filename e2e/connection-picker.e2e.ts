@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync, mkdirSync } from "node:fs";
+import { hideExistingItems } from "./connections-panel.js";
 import { seedUIState } from "./ui-state-fixture.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -29,11 +30,12 @@ const clientModule = `customElements.define("marinara-capability-${packageId}", 
     const render = () => {
       if(this.getAttribute("view") !== "toolbar") { this.textContent="Picker fixture"; return; }
       window.pickerHost=this;
-      const button=document.createElement("button"); button.type="button";
+      // Every props event updates the one button: a new one would drop the focus the picker opens from and returns to.
+      const button=this.querySelector("button")??document.createElement("button"); button.type="button";
       button.textContent="Pick"; button.setAttribute("aria-label","Open shared picker fixture");
       button.className=String(this.capabilityProps?.toolbarButtonClass??"");
       button.onclick=()=>{window.pickerResult=undefined;this.capabilityProps.ui.pickConnection({kind:"image",includeDefault:false,title:"Image model"}).then(r=>window.pickerResult=r)};
-      this.replaceChildren(button);
+      if(button.parentNode!==this) this.replaceChildren(button);
     };this.addEventListener("marinara-capability-props",render);render();
   }
 });`;
@@ -46,6 +48,9 @@ test("package and Engine share typed selection without changing chats or default
     height: 960,
   });
   const previous = (await (await request.get("/api/connections")).json()) as Array<{ id: string; isDefault: unknown }>;
+  // The picker opens on the first account it ranks, and an earlier spec's account (connection-account-folders) can
+  // rank above this one: the page lists only what this test makes.
+  for (const path of ["/api/connection-accounts", "/api/connections"]) await hideExistingItems(page, request, path);
   const created = await request.post("/api/connection-accounts", {
     data: {
       name: `Picker studio ${info.project.name}`,

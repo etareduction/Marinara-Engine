@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // App-wide feature switches (Settings > Advanced > Features)
-// ──────────────────────────────────────────────
 // One cached copy of the `features` app setting. Reads are synchronous and allocation free so hot
 // paths (every provider call, every lorebook scan) can ask without touching storage. The cache is
 // loaded when the app-settings routes register and replaced whenever app-settings storage writes
@@ -24,6 +22,7 @@ import { logger } from "../../lib/logger.js";
 export const FEATURE_ENV_FLAG_OVERRIDES: Partial<Record<FeatureSwitchName, string>> = {
   stableLorebookGroupPicks: "LOREBOOK_STABLE_GROUP_WINNERS",
   providerRetry: "PROVIDER_RETRY_TRANSIENT_ERRORS",
+  newLorebookVectors: "LOREBOOK_NEW_BOOK_VECTORS",
 };
 
 let cached: FeatureSettings = {};
@@ -130,4 +129,12 @@ export function featureSettingsResponse(): FeatureSettingsResponse {
 export function resetFeatureSettingsForTests(settings: FeatureSettings = {}): void {
   cached = normalizeFeatureSettings(settings);
   notifyFeatureSettingsChange();
+}
+
+/**
+ * `excludeFromVectorization` for a lorebook created without one: excluded unless "Vectors on for new
+ * lorebooks" is on (or LOREBOOK_NEW_BOOK_VECTORS pins it on).
+ */
+export function defaultNewLorebookExcludeFromVectorization(): boolean {
+  return !isFeatureEnabled("newLorebookVectors");
 }

@@ -1,13 +1,13 @@
 import type { FastifyInstance } from "fastify";
-import { mkdir, open, stat, unlink } from "fs/promises";
-import { extname, join } from "path";
-import { DATA_DIR } from "../utils/data-dir.js";
-import { resolveInside } from "../utils/security.js";
+import { extname } from "../platform/host-path.js";
+import { openMediaStore } from "../platform/media-store.js";
+import { openFileForReading } from "../platform/files.js";
 import { logger } from "../lib/logger.js";
 import { notFound } from "../utils/not-found.js";
-import { writeFileAtomic } from "../utils/atomic-write.js";
+import { sendValidatedMediaFile } from "../utils/media-file-security.js";
+import { NOTIFICATION_SOUND_RATE_LIMIT } from "../middleware/rate-limit.js";
 
-const NOTIFICATION_SOUNDS_DIR = join(DATA_DIR, "notification-sounds");
+const notificationSounds = openMediaStore("notificationSounds");
 const MAX_NOTIFICATION_SOUND_BYTES = 10 * 1024 * 1024;
 
 type NotificationSoundFormat = {
@@ -65,22 +65,22 @@ export function detectNotificationSoundFormat(buffer: Buffer): NotificationSound
   return null;
 }
 
-function soundPath(extension: NotificationSoundFormat["extension"]): string {
-  return resolveInside(NOTIFICATION_SOUNDS_DIR, `notification${extension}`);
+function soundName(extension: NotificationSoundFormat["extension"]): string {
+  return `notification${extension}`;
 }
 
 async function findStoredNotificationSound(): Promise<StoredNotificationSound | null> {
   const candidates = await Promise.all(
     STORED_FORMATS.map(async (format) => {
-      const path = soundPath(format.extension);
-      try {
-        const details = await stat(path);
-        if (!details.isFile()) return null;
-        return { ...format, path, updatedAt: details.mtime.toISOString(), mtimeMs: details.mtimeMs };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw error;
-      }
+      const path = soundName(format.extension);
+      const details = await notificationSounds.stat(path);
+      if (details?.kind !== "file") return null;
+      return {
+        ...format,
+        path,
+        updatedAt: new Date(details.lastModified).toISOString(),
+        mtimeMs: details.lastModified,
+      };
     }),
   );
   const newest = candidates
@@ -94,11 +94,9 @@ async function findStoredNotificationSound(): Promise<StoredNotificationSound | 
 async function removeStoredNotificationSounds(exceptPath?: string) {
   await Promise.all(
     STORED_FORMATS.map(async (format) => {
-      const path = soundPath(format.extension);
-      if (path === exceptPath) return;
-      await unlink(path).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
+      const path = soundName(format.extension);
+      // A missing file is no error.
+      if (path !== exceptPath) notificationSounds.removeSync(path);
     }),
   );
 }
@@ -122,10 +120,12 @@ function soundStatus(sound: StoredNotificationSound | null) {
   };
 }
 
-export async function notificationSoundRoutes(app: FastifyInstance) {
-  app.get("/", async () => soundStatus(await findStoredNotificationSound()));
+const rateLimited = { config: { rateLimit: NOTIFICATION_SOUND_RATE_LIMIT } };
 
-  app.post("/upload", async (req, reply) => {
+export async function notificationSoundRoutes(app: FastifyInstance) {
+  app.get("/", rateLimited, async () => soundStatus(await findStoredNotificationSound()));
+
+  app.post("/upload", rateLimited, async (req, reply) => {
     let upload;
     try {
       upload = await req.file({ limits: { fileSize: MAX_NOTIFICATION_SOUND_BYTES + 1 } });
@@ -145,6 +145,11 @@ export async function notificationSoundRoutes(app: FastifyInstance) {
     try {
       buffer = await upload.toBuffer();
     } catch (error) {
+      // toBuffer() throws once the stream passes the per-route fileSize limit; that is the
+      // size rule, not an unreadable file, and the person needs to be told which.
+      if ((error as { code?: string }).code === "FST_REQ_FILE_TOO_LARGE") {
+        return reply.status(413).send({ error: "Notification sound must be 10 MB or smaller." });
+      }
       logger.warn(error, "Failed to read custom notification sound upload");
       return reply.status(400).send({ error: "The notification sound could not be read." });
     }
@@ -161,18 +166,18 @@ export async function notificationSoundRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "The uploaded file is not a supported audio container." });
     }
 
-    const finalPath = soundPath(uploadedExtension);
+    const finalPath = soundName(uploadedExtension);
     try {
       return await withNotificationSoundLock(async () => {
-        await mkdir(NOTIFICATION_SOUNDS_DIR, { recursive: true });
-        await writeFileAtomic(finalPath, buffer);
+        await notificationSounds.write(finalPath, buffer);
         await removeStoredNotificationSounds(finalPath);
-        const details = await stat(finalPath);
+        const details = await notificationSounds.stat(finalPath);
+        if (!details) throw new Error("The saved notification sound is missing");
         return soundStatus({
           extension: uploadedExtension,
           mimeType: format.mimeType,
           path: finalPath,
-          updatedAt: details.mtime.toISOString(),
+          updatedAt: new Date(details.lastModified).toISOString(),
         });
       });
     } catch (error) {
@@ -181,32 +186,52 @@ export async function notificationSoundRoutes(app: FastifyInstance) {
     }
   });
 
-  app.delete("/", async (_req, reply) => {
-    await withNotificationSoundLock(() => removeStoredNotificationSounds());
+  app.delete("/", rateLimited, async (_req, reply) => {
+    try {
+      await withNotificationSoundLock(() => removeStoredNotificationSounds());
+    } catch (error) {
+      // Windows refuses to delete a file another program (antivirus, a media player) holds open.
+      // Log the real reason so the server console shows it, not only the client's toast.
+      logger.error(error, "Failed to remove custom notification sound");
+      const code = (error as NodeJS.ErrnoException).code;
+      return reply.status(500).send({
+        error:
+          code === "EPERM" || code === "EBUSY" || code === "EACCES"
+            ? "The notification sound file is in use or locked by another program. Close it there and try again."
+            : "Failed to remove the notification sound.",
+      });
+    }
     return reply.status(204).send();
   });
 
-  app.get("/file", async (_req, reply) => {
+  app.get("/file", rateLimited, async (req, reply) => {
     const sound = await findStoredNotificationSound();
     if (!sound) return notFound(reply, "No custom notification sound.");
     // Open a handle before replying: a concurrent replace/delete can remove
     // the file after discovery, and an open handle keeps the bytes readable.
     let handle;
     try {
-      handle = await open(sound.path, "r");
+      handle = await openFileForReading(notificationSounds.pathOf(sound.path));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return notFound(reply, "No custom notification sound.");
       }
       throw error;
     }
-    const details = await handle.stat();
-    return reply
-      .header("Content-Type", sound.mimeType)
-      .header("Content-Length", details.size.toString())
-      .header("Content-Disposition", "inline")
-      .header("Cache-Control", "no-cache")
-      .header("X-Content-Type-Options", "nosniff")
-      .send(handle.createReadStream());
+    let details;
+    try {
+      details = await handle.stat();
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+    reply.header("Content-Disposition", "inline").header("X-Content-Type-Options", "nosniff");
+    // Safari (macOS, iPhone, iPad) only plays audio from servers that answer byte-range
+    // requests with 206; a plain 200 makes it fail and fall back to the default ping.
+    return sendValidatedMediaFile(
+      reply,
+      { handle, mimeType: sound.mimeType, size: details.size, mtimeMs: details.mtimeMs },
+      { method: req.method, rangeHeader: req.headers.range, cacheControl: "no-cache" },
+    );
   });
 }

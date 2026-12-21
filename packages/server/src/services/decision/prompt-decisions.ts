@@ -14,7 +14,7 @@
  * Answers are cached for the turn, so a regeneration, a swipe and Peek Prompt all see
  * the same branches, and the model is only asked again when a new message arrives.
  */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../utils/sha256.js";
 import {
   collectDecisionQuestions,
   decisionLocalSlotForId,
@@ -53,6 +53,7 @@ import {
   type DecisionTimerState,
   type HeldDecision,
 } from "./decision-timers.js";
+import { isDebugAgentsEnabled } from "../../config/runtime-config.js";
 
 export interface PlannedDecision {
   kind: "noul" | "choice";
@@ -208,7 +209,7 @@ export function reachableDecisionStatements(texts: readonly string[], ctx: Macro
  * than handed the previous reply's answers.
  */
 export function replyDecisionTurnId(messageId: string | null | undefined, reply: string): string {
-  return `${messageId || "reply"}:${createHash("sha256").update(reply).digest("hex").slice(0, 16)}`;
+  return `${messageId || "reply"}:${sha256Hex(reply).slice(0, 16)}`;
 }
 
 /**
@@ -239,10 +240,14 @@ export function promptDecisionCacheKey(chatId: string, latestMessageId: string |
 
 /**
  * The macro context an agent template is resolved in, near enough to plan with: the
- * agent executor names `{{char}}` as every character in the chat, not one of them.
+ * agent executor names `{{char}}` as every character in the chat, not one of them, and
+ * `{{agent::TYPE}}` reads the trackers' saved state, not the preset's sections.
  */
-export function agentShapedDecisionContext(ctx: MacroContext): MacroContext {
-  return { ...ctx, char: ctx.characters.join(", ") || "Assistant" };
+export function agentShapedDecisionContext(
+  ctx: MacroContext,
+  trackerMacroData: Record<string, string> = {},
+): MacroContext {
+  return { ...ctx, char: ctx.characters.join(", ") || "Assistant", agentData: trackerMacroData };
 }
 
 /**
@@ -649,7 +654,7 @@ export async function answerPromptDecisions(args: {
   }
   for (const result of report)
     logDebugOverride(
-      backend?.debugMode === true || process.env.DEBUG_AGENTS === "true",
+      backend?.debugMode === true || isDebugAgentsEnabled(),
       "[decision] Turn %s: %s",
       args.cacheKey,
       JSON.stringify(result),
@@ -803,5 +808,3 @@ export function createLorebookDecisionResolver(args: {
   resolver.planText = (text) => planDecisionStatements(text, args.macroContext, { settledOnly: true }).text;
   return resolver;
 }
-
-export { DECISION_CHOICE_NONE };

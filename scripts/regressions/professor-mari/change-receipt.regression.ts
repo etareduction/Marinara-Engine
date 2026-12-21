@@ -1,4 +1,4 @@
-// Slice 74: the change receipt. A change Mari applies leaves a small record on her message - excerpts per
+// The change receipt. A change Mari applies leaves a small record on her message - excerpts per
 // field, list names, her reason, the undo deadline - so the card stays full after Keep / Undo / reload. This
 // pins record building, the size cap, the merge of one run's commands, the old-message fallback state and
 // the Keep / Undo outcome write-back.
@@ -106,6 +106,36 @@ assert.deepEqual(book.added, ["Onion field"], "a lorebook entry is named, never 
 assert.deepEqual(book.edited, ["Swamp"]);
 assert.ok(!JSON.stringify(shrek.changes).includes('"content"'), "no row JSON in the record");
 
+// A Card Field Alternative is named by its label, else its text.
+const rainy = { id: "alt-1", field: "description", label: "Rainy", value: "Wet.", chatIds: [] };
+const alternatives = buildMariWorkspaceActionResult(
+  "character.alternatives.update",
+  applied([
+    {
+      table: "characters",
+      id: "shrek",
+      action: "update",
+      before: { id: "shrek", data: { name: "Shrek", extensions: { cardFieldAlternatives: [rainy] } } },
+      after: {
+        id: "shrek",
+        data: {
+          name: "Shrek",
+          extensions: {
+            cardFieldAlternatives: [
+              { ...rainy, value: "Soaked." },
+              { id: "alt-2", field: "appearance", value: "Red parka, scarf.", chatIds: [] },
+            ],
+          },
+        },
+      },
+    },
+  ]),
+);
+const alternativesChange = alternatives?.changes?.find((change) => change.kind === "list");
+assert.ok(alternativesChange?.kind === "list", JSON.stringify(alternatives?.changes));
+assert.deepEqual(alternativesChange.edited, ["Rainy"], "a labelled alternative is named by its label");
+assert.deepEqual(alternativesChange.added, ["Red parka, scarf."], "an unlabelled one by its text, never raw JSON");
+
 // A change with no restore copy (no review on the result) is saved and has no undo.
 const unreviewed = buildMariWorkspaceActionResult(
   "character.update",
@@ -116,7 +146,7 @@ assert.equal(unreviewed?.reviewIds, undefined);
 assert.equal(unreviewed?.undoUntil, undefined);
 assert.equal(mariReceiptState(unreviewed!, new Set()), "saved");
 
-// Slice 87: a created character keeps the name and all 14 fields, text and lists first, and no Keep / expiry is shown.
+// A created character keeps the name and all 14 fields, text and lists first, and no Keep / expiry is shown.
 const fourteen = Object.fromEntries(
   Array.from({ length: 14 }, (_, index) => [`field${index}`, index % 2 ? `Value ${index}` : index]),
 );
@@ -145,7 +175,7 @@ assert.ok(
   "switches and numbers come after text on a created record",
 );
 
-// Slice 87: a new lorebook shows its entries with keys and text; its switches come last.
+// A new lorebook shows its entries with keys and text; its switches come last.
 const lorebook = buildMariWorkspaceActionResult(
   "lorebook.create",
   applied(
@@ -189,7 +219,7 @@ assert.ok(
   "a switch is still shown",
 );
 
-// Slice 87: a preset's changed setting (parameters.maxTokens) is shown, not hidden in the field count.
+// A preset's changed setting (parameters.maxTokens) is shown, not hidden in the field count.
 const preset = buildMariWorkspaceActionResult(
   "preset.update",
   applied([
@@ -440,11 +470,11 @@ const stopStrings = deeperList?.changes?.find((change) => change.field === "para
 assert.ok(stopStrings?.kind === "list");
 assert.deepEqual(stopStrings.added, ["User:"], "names are flattened and clipped like every list name");
 
-// The head line names the nested thing ("onboarding"), not the container ("extensions").
+// The head line names the nested thing (Player Setup, the onboarding block), not the container ("extensions").
 {
   const t = (key: string, options?: Record<string, unknown>) => `${key}${options ? JSON.stringify(options) : ""}`;
   const summary = receiptSummary(onboarded!, t, "en");
-  assert.match(summary, /onboarding/u, "the summary says what changed");
+  assert.match(summary, /player setup/u, "the summary names the feature as players and authors see it");
   assert.doesNotMatch(summary, /extensions/u);
 }
 
@@ -592,7 +622,7 @@ function gandalfResult(): MariWorkspaceActionResult {
   };
 }
 
-// Slice 87: an apply that did not save leaves a "Not saved" result with the reason; a dry run leaves none.
+// An apply that did not save leaves a "Not saved" result with the reason; a dry run leaves none.
 const failed = buildMariFailedActionResult(
   "character.update",
   { apply: true, id: "shrek", data: { name: "Shrek" } },
@@ -623,7 +653,7 @@ assert.equal(
   "a create that failed has no id yet",
 );
 
-// Slice 87: the card has no Keep (an applied change is saved; Undo is the only answer), and every changed
+// The card has no Keep (an applied change is saved; Undo is the only answer), and every changed
 // field stays reachable behind "Show all".
 const card = readFileSync(
   new URL("../../../packages/client/src/components/chat/MariChangeReceipt.tsx", import.meta.url),
@@ -662,6 +692,161 @@ assert.match(
   const summary = receiptSummary(lorebook, t, "en");
   assert.match(summary, /marichangereceipt\.fieldCount\{"count":2\}/u, "fields exclude the entry list");
   assert.match(summary, /marichangereceipt\.entryCount\{"count":3\}/u, "entries are counted on their own");
+}
+
+// ── Whole text: a long field keeps both sides whole, so the card can show every word that changed ──
+{
+  const longOld = `${"The preset writes its own XML tags and keeps the lore in reach. ".repeat(30)}End.`;
+  const longNew = longOld.replace("keeps the lore in reach", "keeps the lore and cards in reach");
+  const record = buildMariWorkspaceActionResult(
+    "preset.update",
+    applied(
+      [
+        {
+          table: "prompt_presets",
+          id: "p1",
+          action: "update",
+          before: { id: "p1", name: "Sim", description: longOld },
+          after: { id: "p1", name: "Sim", description: longNew },
+        },
+      ],
+      "rev-long",
+    ),
+  );
+  const description = record?.changes?.find((change) => change.field === "description");
+  assert.ok(description?.kind === "text" && description.full, "a long description is kept whole");
+  assert.equal(description.before, longOld);
+  assert.equal(description.after, longNew);
+}
+
+// The whole-text allowance is per record: past it, later fields fall back to excerpts around the change.
+{
+  const page = `${"word ".repeat(1500)}`; // 7500 characters, under the per-side cap
+  const before: Record<string, unknown> = { id: "big2", data: {} };
+  const after: Record<string, unknown> = { id: "big2", data: {} };
+  for (let index = 0; index < 4; index += 1) {
+    (before.data as Record<string, unknown>)[`field_${index}`] = `${page}old`;
+    (after.data as Record<string, unknown>)[`field_${index}`] = `${page}new`;
+  }
+  const record = buildMariWorkspaceActionResult(
+    "character.update",
+    applied([{ table: "characters", id: "big2", action: "update", before, after }], "rev-big2"),
+  );
+  const texts = (record?.changes ?? []).filter((change) => change.kind === "text");
+  assert.equal(texts.length, 4);
+  const whole = texts.filter((change) => change.kind === "text" && change.full).length;
+  assert.ok(whole >= 1 && whole < 4, `the allowance keeps some fields whole, not all (${whole})`);
+  for (const change of texts) {
+    if (change.kind !== "text" || change.full) continue;
+    assert.ok(change.after.endsWith("new"), "an excerpt still shows the change");
+    assert.ok(change.after.length <= MARI_RECEIPT_LIMITS.text + 2);
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(record));
+  assert.ok(bytes < 70000, `whole text stays inside the record's allowance (${bytes} bytes)`);
+}
+
+// An edited preset section keeps its old text, so the card can show what changed inside it.
+{
+  const section = (content: string): Record<string, unknown> => ({
+    id: "s1",
+    presetId: "p2",
+    name: "Word Count",
+    content,
+  });
+  const record = buildMariWorkspaceActionResult(
+    "preset.update",
+    applied(
+      [
+        {
+          table: "prompt_sections",
+          id: "s1",
+          action: "update",
+          before: section("Write about 300 words."),
+          after: section("Write about 500 words."),
+        },
+      ],
+      "rev-section",
+    ),
+  );
+  const list = record?.changes?.find((change) => change.kind === "list");
+  assert.ok(list?.kind === "list" && list.items?.length, "the section edit is a list item");
+  assert.equal(list.items![0]?.before, "Write about 300 words.", "the section's old text is kept");
+  assert.equal(list.items![0]?.text, "Write about 500 words.");
+}
+
+// A replaced section keeps its old text too; a cleared one keeps all of it; an entry edited twice in one
+// run shows the text the run found, not the middle step.
+{
+  const section = (content: string): Record<string, unknown> => ({
+    id: "s1",
+    presetId: "p2",
+    name: "Word Count",
+    content,
+  });
+  const sectionRecord = (action: "update" | "replace", from: string, to: string, review: string) =>
+    buildMariWorkspaceActionResult(
+      "preset.update",
+      applied([{ table: "prompt_sections", id: "s1", action, before: section(from), after: section(to) }], review),
+    );
+  const itemOf = (record: MariWorkspaceActionResult | null | undefined) => {
+    const list = record?.changes?.find((change) => change.kind === "list");
+    assert.ok(list?.kind === "list" && list.items?.length, "the section is a list item");
+    return list.items![0]!;
+  };
+  assert.equal(itemOf(sectionRecord("replace", "Old words.", "New words.", "rev-r")).before, "Old words.");
+  const longOld = "word ".repeat(200).trim();
+  assert.equal(
+    itemOf(sectionRecord("update", longOld, "", "rev-c")).before,
+    longOld,
+    "a cleared section keeps its text",
+  );
+  const first = sectionRecord("update", "Write about 300 words.", "Write about 500 words.", "rev-a");
+  const second = sectionRecord("update", "Write about 500 words.", "Write about 700 words.", "rev-b");
+  const [merged] = mergeMariActionResults([first!, second!]);
+  const item = itemOf(merged);
+  assert.equal(item.before, "Write about 300 words.", "the merged card starts where the run found it");
+  assert.equal(item.text, "Write about 700 words.", "and ends where the run left it");
+}
+
+// A keys-only edit later in the run keeps the text the run found; a merged run keeps the record allowance.
+{
+  const entry = (id: string, content: string, keys: string[]): Record<string, unknown> => ({
+    id,
+    presetId: "p3",
+    name: `Entry ${id}`,
+    content,
+    keys,
+  });
+  const run = (id: string, before: Record<string, unknown>, after: Record<string, unknown>, review: string) =>
+    buildMariWorkspaceActionResult(
+      "preset.update",
+      applied([{ table: "prompt_sections", id, action: "update", before, after }], review),
+    )!;
+  const items = (record: MariWorkspaceActionResult | undefined) => {
+    const list = record?.changes?.find((change) => change.kind === "list");
+    assert.ok(list?.kind === "list" && list.items?.length, "entries are list items");
+    return list.items!;
+  };
+  const textEdit = run("e1", entry("e1", "Original.", ["a"]), entry("e1", "Revised.", ["a"]), "rev-k1");
+  const keysEdit = run("e1", entry("e1", "Revised.", ["a"]), entry("e1", "Revised.", ["a", "b"]), "rev-k2");
+  const [keys] = mergeMariActionResults([textEdit, keysEdit]);
+  assert.equal(items(keys)[0]?.before, "Original.", "a keys-only edit keeps the run's old text");
+  assert.deepEqual(items(keys)[0]?.keys, ["a", "b"]);
+
+  const big = (seed: string) => `${seed} `.repeat(1500);
+  const runs = ["x1", "x2", "x3"].map((id, index) =>
+    run(id, entry(id, big(`old${index}`), []), entry(id, big(`new${index}`), []), `rev-${id}`),
+  );
+  const [merged] = mergeMariActionResults(runs);
+  const whole = items(merged).reduce(
+    (sum, item) => sum + (item.full ? (item.before ?? "").length + (item.text ?? "").length : 0),
+    0,
+  );
+  assert.ok(whole <= MARI_RECEIPT_LIMITS.recordText, `a merged run keeps the allowance (${whole})`);
+  assert.ok(
+    items(merged).some((item) => !item.full && (item.text ?? "").length <= MARI_RECEIPT_LIMITS.entryText + 2),
+    "past the allowance an entry falls back to an excerpt",
+  );
 }
 
 console.log("change-receipt regression passed");

@@ -1,11 +1,12 @@
-// #5073: the composer attach control for Professor Mari — a paperclip that opens a small menu
+// #5073: the composer attach control for Professor Mari — a plus button that opens a small menu
 // (like Claude's "+") instead of jumping straight to the file picker. Shared by both the floating
 // and docked composers so the menu can't drift between them. Mirrors the adjacent connection popover
 // (anchored div + outside-click + in-dialog focus scope), matching the surrounding composer code.
 // It doubles as the index of what she can do: Attach, the `@` link, and her commands (the `/` menu's list).
-import { useEffect, useRef, useState } from "react";
-import { AtSign, Layers, MessageSquareText, Paperclip } from "lucide-react";
+import { useRef, useState } from "react";
+import { AtSign, Layers, MessageSquareText, Paperclip, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useDismiss } from "../../hooks/use-dismiss";
 import { useInDialogFocusScope } from "../../hooks/use-in-dialog-focus-scope";
 import { MARI_COMMANDS, type MariCommandId } from "../../lib/mari-commands";
 import { MariRow } from "./mari-primitives";
@@ -24,7 +25,7 @@ interface Props {
   availableCommands: readonly MariCommandId[];
   /** A count shown beside a command (active skills, saved memories, pending approvals). */
   commandCounts?: Partial<Record<MariCommandId, number>>;
-  /** Pending file attachments on the composer (drives the active paperclip state). */
+  /** Pending file attachments on the composer (drives the plus button's active state). */
   attachedFileCount: number;
   /** Attached reference-context items on this Mari chat (drives the menu badge). */
   attachedContextCount: number;
@@ -50,16 +51,7 @@ export function MariAttachButton({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onMouseDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (buttonRef.current?.contains(target) || menuRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    document.addEventListener("mousedown", onMouseDown);
-    return () => document.removeEventListener("mousedown", onMouseDown);
-  }, [open]);
+  useDismiss(menuRef, open, () => setOpen(false), { openerRef: buttonRef });
   // Escape closes only this menu; a second Escape reaches the omnibar.
   const onMenuKeyDown = useInDialogFocusScope(menuRef, () => setOpen(false), open);
 
@@ -79,7 +71,7 @@ export function MariAttachButton({
         type="button"
         onClick={() => setOpen((current) => !current)}
         disabled={disabled}
-        // R11: a quiet 34px circle (44px hit area on touch, globals.css); filled while open or in use.
+        // A quiet 34px circle (44px hit area on touch, globals.css); filled while open or in use.
         className="mari-composer-icon"
         data-active={attachedFileCount > 0 || attachedContextCount > 0 ? "true" : undefined}
         title={localizeUi("ui.chat.homeprofessormarichat.attachMenuLabel")}
@@ -87,7 +79,7 @@ export function MariAttachButton({
         aria-haspopup="menu"
         aria-expanded={open}
       >
-        {isReading ? <Spinner size="lg" aria-hidden="true" /> : <Paperclip strokeWidth={1.75} aria-hidden="true" />}
+        {isReading ? <Spinner size="lg" aria-hidden="true" /> : <Plus strokeWidth={1.75} aria-hidden="true" />}
       </button>
 
       {open && (
@@ -95,7 +87,7 @@ export function MariAttachButton({
           ref={menuRef}
           role="menu"
           onKeyDown={onMenuKeyDown}
-          className="mari-composer-menu__popover"
+          className="mari-menu mari-composer-menu__popover"
           data-component="MariAttachMenu"
         >
           <p className="mari-composer-menu__head">{localizeUi("mari.composerCommands.section.attach")}</p>

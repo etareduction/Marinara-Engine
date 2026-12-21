@@ -10,8 +10,10 @@ import {
   DEFAULT_WRITER_REFERENCE_INSTRUCTION,
   modelReadsImages,
   readWriterReferenceSettings,
+  resolveImageBackend,
   resolveReferencePictureTarget,
   routeReferencePictures,
+  bytesToBase64,
 } from "@marinara-engine/shared";
 import { avatarImageService } from "../avatars/generation/generation-context.js";
 import { imageConnectionTakesReferencePicture } from "./image-generation.js";
@@ -21,6 +23,7 @@ import {
   type IllustratorPersonaReference,
 } from "./illustrator-references.js";
 import { logger } from "../../lib/logger.js";
+import { readLorebookReferenceImages, type LorebookImageEntry } from "../generation/lorebook-image-prompt.js";
 import type { BaseLLMProvider, ChatMessage } from "../llm/base-provider.js";
 import { withLorebookImageCompatibility } from "../llm/lorebook-image-provider.js";
 import { getSharp } from "../../utils/sharp.js";
@@ -45,8 +48,14 @@ export interface WriterReferencePayload {
   pictures: WriterReferencePicture[];
 }
 
-export function readWriterReferencePayload(memory: Record<string, unknown>): WriterReferencePayload | null {
-  const value = memory[WRITER_REFERENCE_MEMORY_KEY] as Partial<WriterReferencePayload> | undefined;
+/** Knowledge Retrieval file pages whose text says too little, sent to the agent as pictures (same shape). */
+export const KNOWLEDGE_PAGE_PICTURES_MEMORY_KEY = "_knowledgePagePictures";
+
+export function readWriterReferencePayload(
+  memory: Record<string, unknown>,
+  key: string = WRITER_REFERENCE_MEMORY_KEY,
+): WriterReferencePayload | null {
+  const value = memory[key] as Partial<WriterReferencePayload> | undefined;
   if (!value || !Array.isArray(value.pictures) || value.pictures.length === 0) return null;
   const pictures = value.pictures.filter(
     (picture): picture is WriterReferencePicture =>
@@ -79,7 +88,7 @@ export async function prepareWriterReferencePicture(input: string): Promise<stri
         })
         .jpeg({ quality: WRITER_REFERENCE_JPEG_QUALITY })
         .toBuffer();
-      return `data:image/jpeg;base64,${out.toString("base64")}`;
+      return `data:image/jpeg;base64,${bytesToBase64(out)}`;
     } catch (error) {
       logger.warn(error, "[writer-references] Could not shrink a reference picture; sending it as it is");
     }
@@ -147,6 +156,27 @@ export function withWriterReferenceFallback(
   });
 }
 
+/**
+ * Writer reference pictures (V-102 Fallback A) on one prompt writer call: when the memory carries
+ * pictures (the image connection drops them, so the writer sees them), attaches them, wraps the
+ * provider in the refusal fallback and logs the attach. Unchanged when there are none.
+ */
+export function withWriterReferencePictures(
+  messages: ChatMessage[],
+  provider: BaseLLMProvider,
+  memory: Record<string, unknown>,
+  visionKey: string,
+  logLabel: string,
+): { messages: ChatMessage[]; provider: BaseLLMProvider } {
+  const payload = readWriterReferencePayload(memory);
+  if (!payload) return { messages, provider };
+  logWriterReferenceAttach(logLabel, payload);
+  return {
+    messages: attachWriterReferencePictures(messages, payload),
+    provider: withWriterReferenceFallback(provider, payload, visionKey),
+  };
+}
+
 /** One line per request that carries pictures; a writer that refuses them logs its own line (withWriterReferenceFallback). */
 export function logWriterReferenceAttach(where: string, payload: WriterReferencePayload): void {
   const bytes = payload.pictures.reduce(
@@ -166,6 +196,31 @@ type AvatarConnection = Parameters<typeof avatarImageService>[0];
 /** What the routing reads from an image connection; the API key is not needed, so a keyless row will do. */
 export type ImageConnectionLike = Pick<AvatarConnection, "model" | "baseUrl" | "imageService" | "comfyuiWorkflow">;
 
+/** Empty fields read as unset, so a connection row will do. */
+type ImageConnectionFields = Partial<Record<keyof ImageConnectionLike, string | null>>;
+
+/** Whether the image connection sends reference pictures to its model at all. */
+export function imageConnectionTakesReferences(imageConnection: ImageConnectionFields): boolean {
+  return imageConnectionTakesReferencePicture(avatarImageService(imageConnection as AvatarConnection));
+}
+
+/** Services that use only the first reference picture, as the start of image to image (Draw Things is automatic1111). */
+const START_PICTURE_BACKENDS = new Set(["arli", "stability", "automatic1111"]);
+
+/**
+ * Whether lorebook entry pictures go to the image connection (#9698): only one that takes them as references. A
+ * service in START_PICTURE_BACKENDS would draw over the entry's picture instead.
+ */
+export function imageConnectionTakesEntryPictures(imageConnection: ImageConnectionFields): boolean {
+  const connection = avatarImageService(imageConnection as AvatarConnection);
+  return (
+    imageConnectionTakesReferencePicture(connection) &&
+    !START_PICTURE_BACKENDS.has(
+      resolveImageBackend(connection.source, connection.baseUrl, connection.serviceHint, connection.model),
+    )
+  );
+}
+
 /**
  * The writer's pictures for one Illustrator run, or null with a log line saying why not. Shared by the chat
  * pipeline, `[illustrate:]`, the retry route and the Gallery's illustrate button, so they all route alike.
@@ -182,8 +237,13 @@ type CollectWriterReferenceArgs = {
   cast: { chatCharacters: IllustratorChatCharacterReference[]; persona: IllustratorPersonaReference | null };
   references: Pick<
     Parameters<typeof resolveIllustratorCharacterReferences>[0],
-    "charactersStore" | "chatScope" | "characterGallery" | "personaGallery"
+    "charactersStore" | "chatScope" | "chatProjection" | "characterGallery" | "personaGallery"
   >;
+  /**
+   * The activated lorebook entries with pictures (#10096). Their pictures fill what the cast leaves, so a target that
+   * holds them back from the image model ("Prompt writer", or "Automatic" without references) sends them here.
+   */
+  lorebookImageEntries?: () => Promise<readonly LorebookImageEntry[] | null | undefined>;
 };
 
 /** Never fails the run: pictures that can't be read leave the writer without them (a cancel still cancels). */
@@ -208,9 +268,7 @@ async function collectWriterReferencePicturesOrThrow(
       : args.agentSettings?.useAvatarReferences === true;
   if (!avatarReferencesOn) return null;
   const target = resolveReferencePictureTarget(args.chatMeta.illustratorReferencePictureTarget, args.agentSettings);
-  const takesReferences = imageConnectionTakesReferencePicture(
-    avatarImageService(args.imageConnection as AvatarConnection),
-  );
+  const takesReferences = imageConnectionTakesReferences(args.imageConnection);
   if (!routeReferencePictures(target, takesReferences).toWriter) {
     if (target === "auto")
       logger.info("[writer-references] Skipped: the image connection takes reference pictures itself");
@@ -249,6 +307,14 @@ async function collectWriterReferencePicturesOrThrow(
     const dataUrl = await prepareWriterReferencePicture(image);
     if (dataUrl) pictures.push({ label: resolution.referenceNames[index] ?? "reference", dataUrl });
   }
+  const room = WRITER_REFERENCE_MAX_PICTURES - pictures.length;
+  if (room > 0 && args.lorebookImageEntries) {
+    const lorebook = await readLorebookReferenceImages((await args.lorebookImageEntries()) ?? [], room);
+    for (const [index, image] of lorebook.images.entries()) {
+      const dataUrl = await prepareWriterReferencePicture(image);
+      if (dataUrl) pictures.push({ label: lorebook.labels[index] ?? "lorebook reference", dataUrl });
+    }
+  }
   if (pictures.length === 0) {
     logger.info("[writer-references] Skipped: no reference pictures for %s", requestedNames.join(", ") || "the cast");
     return null;
@@ -272,8 +338,5 @@ export function imageModelGetsReferencePictures(
   imageConnection: ImageConnectionLike,
 ): boolean {
   const target = resolveReferencePictureTarget(chatMeta.illustratorReferencePictureTarget, agentSettings);
-  return routeReferencePictures(
-    target,
-    imageConnectionTakesReferencePicture(avatarImageService(imageConnection as AvatarConnection)),
-  ).toImageModel;
+  return routeReferencePictures(target, imageConnectionTakesReferences(imageConnection)).toImageModel;
 }

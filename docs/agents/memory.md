@@ -43,7 +43,7 @@ Before you start: you need an account that offers embeddings. See [Connecting to
 
 Some services offer no embeddings. Marinara then asks you to pick a dedicated embedding account, such as an OpenAI-compatible one, Google, or the built-in model.
 
-To use one source everywhere, choose it on the **Embeddings** job in the **Jobs** box in **Connections**. Accounts with no embedding model of their own use it. An account's own setting still wins.
+To use one source everywhere, choose it on the **Embeddings** job on the **Jobs** page in **Connections**. Accounts with no embedding model of their own use it. An account's own setting still wins.
 
 With no embedding account and no **Embeddings** default, Marinara falls back to a built-in embedding model. It downloads once and runs on your computer with no API key. See [Built-in Model Setup](../connections/local-model.md).
 
@@ -80,6 +80,8 @@ Memory Recall brings back only messages the prompt no longer holds. While the wh
 
 To let recall pick any earlier message, turn on **Recall from the whole chat** below **Enable Memory Recall**. Memories then often repeat messages the prompt already holds, and the repeats cost tokens.
 
+Recalled memories go right after the chat history. To place them yourself, add a **Memory Recall** marker to the chat's preset. See [Order sections for prompt caching](../prompts/presets.md#order-sections-for-prompt-caching). In a Conversation prompt, the `{{memories}}` macro places them.
+
 The live preview in [Peek Prompt](../chats/peek-prompt.md) does not run Memory Recall. With recall on, it can list more history than a reply gets.
 
 ### How Memory Recall behaves
@@ -103,7 +105,7 @@ Open **Chat Settings** and expand **Chat Summary**, under **Lorebooks**. On a co
 1. Under **Summary Scope**, choose **Last** for the most recent messages, or **Range** for a message range.
 2. Click **Generate** to have the AI write an entry, or click **Write** to type one yourself.
 
-Each entry shows a title, its source range or message count, and a token estimate. You can turn it on or off, expand it, **Edit** it or **Delete** it. **Show Inactive** and **Hide Inactive** change what the list shows. **Activate All** and **Deactivate All** switch every entry at once.
+Each entry shows a title, its source range or message count, its timeframe if it has one, and a token estimate. The timeframe says when in the story the entry happens, such as "Day 3, evening". The AI fills it in when its summary prompt asks for one, and the built-in prompt does. You can also set it in **Edit**. You can turn it on or off, expand it, **Edit** it or **Delete** it. **Show Inactive** and **Hide Inactive** change what the list shows. **Activate All** and **Deactivate All** switch every entry at once.
 
 To change several entries, tick them (on a computer, Shift-click to select a range), then use **Enable selected** or **Disable selected**.
 
@@ -114,8 +116,11 @@ If **Review Agent Outputs** is on, AI summaries wait for your approval. See [Age
 The **Automatic Summaries** panel keeps summaries current as you chat.
 
 1. Turn on **Enabled**.
-2. Set **Every** to how many user messages pass between summaries. The default is 5. The range is 1 to 200.
-3. Optional: click **Backfill Summary** to summarize an older chat that never had summaries. A progress bar shows. Click **Stop** to end it early.
+2. Set **Every** to how many messages, yours and the AI's, pass between summaries. The default is 5. The range is 1 to 200.
+3. Set **Read behind** to how many of the newest AI replies a summary waits for. The default is 1: the newest reply is summarized once the next one arrives, so swiping it never changes a reply a summary already covers. 0 includes the newest reply. The range is 0 to 20.
+4. Optional: click **Backfill Summary** to summarize an older chat that never had summaries. A progress bar shows. Click **Stop** to end it early.
+
+Each automatic summary covers only messages no summary covers yet. The count starts after the newest message any summary covers, so after a **Backfill** or a summary you made yourself, the next automatic one waits for **Every** new messages. In a chat with no summaries, the first automatic one covers only the newest messages. Use **Backfill Summary** for the rest.
 
 ### Summary prompt, provider and output size
 
@@ -123,13 +128,91 @@ The **Automatic Summaries** panel keeps summaries current as you chat.
 - **Summary Provider**: the account that writes summaries. It uses your default agent account first and the chat's own second.
 - **Maximum output size**: how long a summary can be. The default is 4096 tokens. The range is 1 to 32768.
 
+### Context sources
+
+What the summary model gets besides the prompt and the messages it summarizes, chosen like an agent's context sources. Every summary request also lists all of the chat's characters by name, including characters who aren't in the current scene, so the summary uses the right names. This applies to **Generate**, **Range**, **Backfill** and Automatic Summaries; **Combine** gets none of it.
+
+- **Characters**: the cards of every character in the chat. **Public Face** sends only each name and Public Face. On at Public Face by default.
+- **Persona**: your persona's card, at **Public Face** or **Full card**. On at Public Face by default.
+- **Tracker data**: the tracker as of the last message being summarized, or only the sections you pick, plus the date, time and location wherever they changed inside those messages. Off by default.
+- **Lorebook entries**: always-on entries, and the entries whose keywords appear anywhere in the messages being summarized, whatever the lorebook's scan depth. Off by default.
+- **Author notes**: the chat's current author notes. Off by default.
+
+Like the display options below, these apply to every Roleplay chat until you change them in one chat. Then **Save as default** makes that chat's choice the default, and **Reset** goes back to it.
+
 ### Display options
 
+- **Summary headers & present range**: labels each entry in the reply prompt with its messages, timeframe and title, for example `Messages #40–#55 · Day 3 — The harbor`, and says which messages the prompt sends in full. That line goes in the `<context>` block right before the newest message, with the tracker data, because it changes with every message. Off by default. It applies to every Roleplay chat unless you change it in one chat. Then **Save as default** makes that chat's choice the default, and **Reset** goes back to it.
+- **Private notes**: lets summaries keep facts only some characters know. Off by default, with **Save as default** and **Reset** as above. See [Private notes](#private-notes).
 - **Hide summarised messages**: hides raw messages once a summary covers them. Off by default.
 - **Recent message tail**: keeps this many of the newest messages visible even when hiding is on. The default is 10. Any whole number from 0 up works. 0 hides the whole summarized batch. Higher values make prompts larger and costlier.
 - **Collapse hidden messages**: changes how hidden messages look in the transcript.
 
 The tail limits summarized messages. A summarized message older than the tail is left out of the prompt right away, even before the next summary hides it. An older message that no summary covers yet is still sent, because leaving it out would lose it. When there are such messages, Chat Summary shows how many under **Recent message tail**. Click **Backfill Summary** to summarize them.
+
+With **Drop Old Messages in Steps** on (Chat Settings → Advanced Parameters), the tail counts back from the newest message a summary covers instead of the newest message. Summarized messages then leave the prompt only on the turn a new summary is saved, so the start of the chat history stays the same between summaries and prompt caching keeps reusing it. See [Drop old messages in steps](../prompts/generation-parameters.md#drop-old-messages-in-steps).
+
+### Private notes
+
+Some facts belong to only some characters: a secret, a lie only the liar knows, a scene another character missed. With **Private notes** on, the summary model may add such facts to an entry as private notes, each naming the characters who know it. A note names characters by name; a name that matches no character in the chat is dropped, and a note with no known name is dropped with it.
+
+In the reply prompt, each character sees only the notes that name them, after the shared summary text, as one block per group of characters, for example `[Known only to Kaito: Kaito took the key from the desk.]`. In a merged group chat, the characters answering together share one prompt: each block appears once, marked with the characters it names, and the model is told who knows it rather than shown it only to them. Notes go by character name, so two characters with the same name share them. Agents that are sent the chat summary, Advanced Memory and the summary's embeddings never see private notes. An agent that edits the reply prompt reads that prompt as it is, notes included.
+
+While **Private notes** is on, the **Summary Prompt** card gets a **Private notes** tab. Its prompt tells the summary model what counts as private and how to write each note. The built-in prompt asks for facts in the third person, with a short line the character actually said when it shows how they speak, so their voice can be matched later. Select **Edit** to change the prompt in place, for example to have each character keep a first-person recollection; this also works in a chat with one character. **Reset to default** brings back the built-in prompt. The app adds the reply format after your prompt, so editing it can't break how notes are read. The prompt applies to every chat, and the Long-term memory import prompt never gets it.
+
+Expand an entry to read its notes. In **Edit**, change a note's text, pick who knows it, add a note with **Add private note** or delete one. An entry may hold notes and no summary text.
+
+When entries are combined, only the summary text is shortened. Their notes carry over unchanged, each labelled with the entry it came from, such as `Messages #12–#20 — The harbor`. Entries that hold more than 50 notes together can't be combined; delete some notes first.
+
+Turning **Private notes** off stops new notes. Notes already saved stay in their entries and still reach their characters; delete them in **Edit** to remove them. With Advanced Memory on, replies get the summaries through Advanced Memory, which uses only their shared text, so private notes reach no one.
+
+### Semantic retrieval
+
+Long chats collect many summaries. With **Semantic retrieval** on, a reply keeps the newest summaries and recalls only the older ones that match what is happening now, instead of sending them all. It needs an embedding source, the same one Memory Recall uses (see [Set the embedding source](#set-the-embedding-source-optional)). With Advanced Memory on, Advanced Memory handles summary recall and this setting is not used.
+
+- **Recent summaries** are always kept.
+- **Older summaries** sets how many of the older ones a reply may recall.
+- **Relevance threshold** drops recalled summaries that match too weakly.
+
+A reply gets both kinds in the preset's **Chat Summary** section, the recalled ones first. To send the recalled ones elsewhere, for example after the chat history, add an **Older Summaries** marker to the preset. See [Move recalled summaries with Older Summaries](../prompts/presets.md#move-recalled-summaries-with-older-summaries).
+
+To compare summaries with the conversation, Marinara turns each one into a vector (an embedding) and saves it with the chat. While Semantic retrieval is on, every summary gets its vector shortly after it is saved or edited, whether you wrote it, Automatic Summary made it, or a backfill or combine did. Under the sliders, Chat Summary shows how many summaries have one, for example `12/15 summaries vectorized`, and which embedding model makes them:
+
+- **Vectorize N missing** makes the missing vectors now. Use it after turning Semantic retrieval on in a chat that already has summaries.
+- **Re-vectorize all** makes every vector again. Use it after the embedding model changes.
+
+### See which summaries a reply used
+
+Under **Chat Summary**, **Active Context** in **Chat Settings** lists the summaries that went into the latest reply, the way it lists lorebook entries. The count line says how many there are and about how many tokens they take. **Chat Summary** in the list at the top opens the Chat Summary panel.
+
+- **RECALLED**: an older summary that Semantic retrieval brought back, with its match score, for example `Vector 0.312`.
+- **RECENT**: one of the newest summaries, which Semantic retrieval always keeps.
+- **ALWAYS**: sent because Semantic retrieval is off, or it is on but couldn't choose (for example, with no embedding source).
+
+Recalled summaries come first, then the recent ones. Each row shows the messages it covers, such as `#12–#40`, and a `Known only to …` line for each group of characters its private notes name. Select a row to read its text and notes. **Open** goes to that entry in the Chat Summary panel.
+
+A reply written by an older version of Marinara has no such record. Until the next reply, Active Context shows the summaries every reply gets and marks the list as an estimate; recalled summaries show up after that reply. With Advanced Memory on, Active Context shows one line instead of rows, because Advanced Memory decides what each reply gets.
+
+### When messages change
+
+Each summary entry remembers the text of the messages it covers. When you edit one of those messages, swipe to another version of it or delete it, the entry shows **Messages changed**. Hiding or showing a message doesn't count. Entries written before this was added start being tracked the first time Chat Summary checks them, so edits made before then don't show.
+
+A marked entry offers two buttons, and nothing changes until you pick one:
+
+- **Re-summarize** writes the entry again from its messages, including the ones it hid, with the current **Summary Prompt** and context sources. A message you hid from the AI yourself stays out, and the entry stops covering it. The entry keeps its place in the list, stays on or off, and keeps the messages it hid. If you edited the entry by hand, Chat Summary asks first, because your edits are replaced. It also asks for entries written before tracking started, since it can't tell whether they were edited. With **Private notes** on, the new notes replace the old ones; with it off, the entry keeps its notes. An entry that covers more than 500 messages can't be re-summarized.
+- **Keep as is** leaves the text as it is and clears the mark until the messages change again.
+
+Combining a marked entry gives a combined entry that is marked too. With Advanced Memory on, entries are never marked: Advanced Memory keeps its own summaries current.
+
+### Deleting messages
+
+Deleting messages updates the summary entries too, whether or not the messages go to the **Trash** tab:
+
+- An entry whose messages are all deleted is deleted with them.
+- Deleting the last messages of the chat also deletes each entry that covers one of them, as **Branch from here** leaves such entries out. An entry you typed with **Write** under **Last** covers no messages, so it stays.
+- An entry that loses some of its messages while others remain stays as it is and shows **Messages changed**. See [When messages change](#when-messages-change).
+
+Remaining messages that a deleted entry hid are shown again, as when you delete the entry yourself. Restoring messages from the **Trash** tab does not bring their entries back.
 
 ### Merged group chats
 
@@ -198,7 +281,15 @@ A failed model call keeps earlier valid memory and shows an error to retry. Do n
 
 If recovered history changes a scene covered by a manual correction, turn that memory off to keep its text for reference, or delete it, then prepare again. **Fix** skips that scene and lists it instead of stopping.
 
-A branch made from a prepared chat, for example with **Branch from here**, keeps its Advanced Memory. A branch made inside a scene reopens that scene: its old summary is dropped and a new one is written when it closes. A chat imported as a new branch is prepared as usual.
+A branch made from a prepared chat, for example with **Branch from here**, keeps its Advanced Memory. A branch made inside a scene reopens that scene: its old summary is dropped and a new one is written when it closes. A Roleplay chat imported from a whole-chat Marinara **JSONL** file keeps its Advanced Memory too. Other imported chats are prepared as usual. See [Exporting and Importing Chats](../chats/export-import.md).
+
+Deleting messages in a Roleplay chat updates its Advanced Memory the same way, without a model call, whether or not the messages go to the **Trash** tab:
+
+- A scene whose messages are all deleted loses its summary and every other memory of it.
+- Deleting the last messages of the chat inside a finished scene reopens that scene, even one that lost messages to an earlier delete. Its old summary is dropped, and a new one is written when it closes. Earlier scenes keep their summaries.
+- A scene that loses some messages while later messages remain keeps its summary and shows up as a memory problem. See [Fixing memory problems](#fixing-memory-problems).
+
+Restoring messages from the **Trash** tab does not bring back the memories the delete removed. Messages restored at the end of the chat join the ongoing scene and are processed like new messages. A message restored earlier in the chat is not checked again for a scene change. Memories a scene kept while some of its messages were deleted can count again once all of those messages are back.
 
 ### Fixing memory problems
 
@@ -340,7 +431,7 @@ Details that most readers do not need. Settings above work without reading this.
 - When the active summaries one character reads pass 70% of the budget, **Updating continuity** combines them into one summary about half their size after the reply, using the helper. The reply never waits. A summary that still covers live messages waits until they leave the live window. If the combined summary is still over the share, the next update halves it again.
 - Each request holds only your **Combine prompt**, one line asking for about half the length, and the summary text. When the text has macros such as `{{user}}`, that line also asks to keep them as written. A text too long for one request is sent in parts, and each part is halved. The helper's reply may be as long as the text plus 1,024 tokens, up to 8,196 tokens or **Chat Summary → Maximum output size** if that is larger.
 - Summaries that different characters read are combined into one, including ones you wrote. Private parts stay in their `{{#if char == "Name"}}…{{/if}}` sections for exactly the characters who knew them. The text each group of characters reads is shortened in a request of its own, without its condition, and goes back inside that same condition. The groups follow the order in which each first appears. A part under 64 tokens stays as it is, with no request. Summaries using other macros stay as they are. If those alone fill a character's share, shorten them by hand or raise the budget. Replaced entries become inactive, so you can turn them back on.
-- If the helper's reply is cut off at its limit, empty, not shorter or adds a macro, or the result would change who can read a part, the summaries stay as they are and the update still finishes. The same summaries are not sent again until one of them changes, or you change the helper model or the **Combine prompt**. **Resume processing** retries an update that stopped with an error.
+- If the helper's reply for one part or group of readers is cut off at its limit, empty, not shorter or adds a macro, that part keeps its text, and the parts it did shorten are still saved. If no part got shorter, or the result would change who can read a part, the summaries stay as they are and the update still finishes. The same summaries are not sent again until one of them changes, or you change the helper model or the **Combine prompt**. **Resume processing** retries an update that stopped with an error.
 - A character's prompt shows a summary's message range and dates only from messages that character can see. The Narrator, replying alone, reads every part once.
 
 ### What recall returns

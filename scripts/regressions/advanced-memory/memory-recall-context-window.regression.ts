@@ -1,22 +1,18 @@
 // Memory Recall adds only messages the prompt no longer sends: nothing while the whole chat fits, and once older
 // history is left out to fit, only chunks none of whose messages are still sent.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { startFakeProvider, writeEventStream } from "../fixtures/fake-provider.js";
+import { makeTempStore } from "../fixtures/temp-store.js";
 
-const dir = mkdtempSync(join(tmpdir(), "marinara-recall-window-"));
-process.env.DATA_DIR = dir;
-process.env.FILE_STORAGE_DIR = join(dir, "storage");
+const store = makeTempStore("recall-window");
 process.env.NODE_ENV = "test";
 process.env.LOG_LEVEL = "silent";
 delete process.env.MARINARA_LITE;
 
 const requireServer = createRequire(new URL("../../../packages/server/package.json", import.meta.url));
 const Fastify = requireServer("fastify") as typeof import("fastify").default;
-const { getDB, closeDB } = await import("../../../packages/server/src/db/connection.js");
+const { getDB } = await import("../../../packages/server/src/db/connection.js");
 const { memoryChunks } = await import("../../../packages/server/src/db/schema/index.js");
 const { generateRoutes } = await import("../../../packages/server/src/routes/generate.routes.js");
 const { createChatsStorage } = await import("../../../packages/server/src/services/storage/chats.storage.js");
@@ -213,6 +209,32 @@ const unitCases = [
     },
   },
   {
+    name: "a chat that only just fits recalls nothing of its own, even when a memories block would not fit beside it",
+    async run() {
+      // Every message fits with nothing to spare, so a block of any size would push out the oldest ones. Reserving
+      // room first used to make chunk A eligible and then drop M0-M4 for it.
+      const fixture = await windowFixture(20, 800, { chunkSize: 5 * 800 });
+      const fit = charFit(50 + 20 * 800);
+      assert.equal(fit(fixture.prompt).length, fixture.prompt.length, "the whole chat fits");
+      const calls = embedCalls;
+      const lines = await recallInto(fixture, fit);
+      assert.deepEqual(lines, []);
+      assert.equal(embedCalls, calls, "nothing to recall, so the query is not embedded");
+      assert.equal(fixture.prompt.filter((message) => message.contextKind === "history").length, 20);
+    },
+  },
+  {
+    name: "a chat that only just fits still recalls imported memories",
+    async run() {
+      const fixture = await windowFixture(20, 800, {
+        chunkSize: 5 * 800,
+        imported: [{ content: "IMPORTED memory from another chat." }],
+      });
+      const lines = await recallInto(fixture, charFit(50 + 20 * 800));
+      assert.deepEqual(lines, ["IMPORTED memory from another chat."]);
+    },
+  },
+  {
     name: "trimmed history: only chunks outside the sent window, and history the memories push out is recallable",
     async run() {
       // Without memories the fit drops M0-M4. The block needs room, so M5-M9 go too, and chunk B can come back.
@@ -254,16 +276,40 @@ const unitCases = [
       assertNoRepeats(fixture, lines, fit);
     },
   },
+  {
+    name: "with a Memory Recall marker, the fit is measured with the memories in the marker, not beside it",
+    async run() {
+      const { MEMORY_RECALL_SLOT_TOKEN } =
+        await import("../../../packages/server/src/services/prompt/memory-recall-slot.js");
+      // The same chat with and without a marker message must keep the same history at every limit: the marker is
+      // replaced by the block, so it takes no room of its own.
+      const differences: string[] = [];
+      for (let slack = 0; slack < 800; slack += 25) {
+        const kept: number[] = [];
+        for (const marker of [false, true]) {
+          const fixture = await windowFixture(20, 800, { chunkSize: 5 * 800 });
+          if (marker) fixture.prompt.splice(1, 0, { role: "system", content: MEMORY_RECALL_SLOT_TOKEN });
+          const fit = charFit(50 + 15 * 800 + slack);
+          await recallInto(fixture, fit);
+          kept.push(fixture.prompt.filter((message) => message.contextKind === "history").length);
+          if (marker) {
+            assert.ok(fixture.prompt[1]!.content.includes("recalled fragments"), "the memories fill the marker");
+            assert.ok(!fixture.prompt.some((message) => message.content.includes(MEMORY_RECALL_SLOT_TOKEN)));
+          }
+        }
+        if (kept[0] !== kept[1]) differences.push(`slack ${slack}: ${kept[0]} without, ${kept[1]} with the marker`);
+      }
+      assert.deepEqual(differences, []);
+    },
+  },
 ];
 
 // ── The same through the generate route, with a fake OpenAI-compatible service ──
 
 const prompts: Array<Array<{ role: string; content: string }>> = [];
 const queryEmbeddings: string[] = [];
-const provider = createServer(async (req, res) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(Buffer.from(chunk));
-  const body = JSON.parse(Buffer.concat(chunks).toString());
+const provider = await startFakeProvider((req, res, raw) => {
+  const body = JSON.parse(raw);
   if (req.url?.endsWith("/embeddings")) {
     const texts: string[] = Array.isArray(body.input) ? body.input : [body.input];
     // The query is the newest user message alone; the chunk holding it also holds HISTORY_28.
@@ -276,10 +322,11 @@ const provider = createServer(async (req, res) => {
   prompts.push(body.messages);
   const content = "The character answers.";
   if (body.stream) {
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(
-      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-    );
+    writeEventStream(res, [
+      { choices: [{ index: 0, delta: { content }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      "[DONE]",
+    ]);
   } else {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(
@@ -291,14 +338,11 @@ const provider = createServer(async (req, res) => {
 const app = Fastify();
 app.decorate("db", db);
 await app.register(generateRoutes, { prefix: "/api/generate" });
-await new Promise<void>((done) => provider.listen(0, "127.0.0.1", done));
-const address = provider.address();
-assert.ok(address && typeof address === "object");
 const connections = createConnectionsStorage(db);
 const connection = await connections.create({
   name: "Recall window fixture",
   provider: "custom",
-  baseUrl: `http://127.0.0.1:${address.port}/v1`,
+  baseUrl: `${provider.origin}/v1`,
   model: "fixture",
   apiKey: "fixture",
   maxContext: 200_000,
@@ -420,9 +464,7 @@ const routeCases = [
 try {
   await runNamedCases([...unitCases, ...routeCases]);
 } finally {
-  provider.closeAllConnections();
-  await new Promise<void>((done) => provider.close(() => done()));
+  await provider.close();
   await app.close();
-  await closeDB();
-  rmSync(dir, { recursive: true, force: true });
+  await store.remove();
 }

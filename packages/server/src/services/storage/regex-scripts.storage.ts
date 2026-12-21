@@ -1,13 +1,10 @@
-// ──────────────────────────────────────────────
-// Storage: Regex Scripts
-// ──────────────────────────────────────────────
 import { eq, asc, inArray } from "../../db/file-query.js";
 import type { DB } from "../../db/connection.js";
 import { regexScripts } from "../../db/schema/index.js";
 import { newId, now } from "../../utils/id-generator.js";
 import type { CreateRegexScriptInput, RegexApplyMode } from "@marinara-engine/shared";
 
-import { createLibraryFoldersStorage } from "./library-folders.storage.js";
+import { createLibraryFoldersStorage, pausedFolderItemIds } from "./library-folders.storage.js";
 
 function deriveApplyMode(input: { applyMode?: RegexApplyMode; promptOnly?: boolean }): RegexApplyMode {
   if (input.applyMode === "prompt" || input.applyMode === "display" || input.applyMode === "both") {
@@ -35,7 +32,7 @@ export function createRegexScriptsStorage(db: DB) {
           .orderBy(asc(regexScripts.order), asc(regexScripts.createdAt), asc(regexScripts.id)),
         createLibraryFoldersStorage(db).list("regex"),
       ]);
-      const pausedIds = new Set(folders.filter((folder) => folder.paused).flatMap((folder) => folder.itemIds));
+      const pausedIds = pausedFolderItemIds(folders);
       return scripts.map((script) => ({ ...script, pausedByFolder: pausedIds.has(script.id) }));
     },
 
@@ -56,6 +53,7 @@ export function createRegexScriptsStorage(db: DB) {
         findRegex: input.findRegex,
         replaceString: input.replaceString ?? "",
         trimStrings: JSON.stringify(input.trimStrings ?? []),
+        trimScope: input.trimScope === "match" ? "match" : "result",
         placement: JSON.stringify(input.placement),
         flags: input.flags ?? "gi",
         promptOnly: promptOnlyForApplyMode(applyMode),
@@ -78,6 +76,7 @@ export function createRegexScriptsStorage(db: DB) {
       if (data.findRegex !== undefined) updateFields.findRegex = data.findRegex;
       if (data.replaceString !== undefined) updateFields.replaceString = data.replaceString;
       if (data.trimStrings !== undefined) updateFields.trimStrings = JSON.stringify(data.trimStrings);
+      if (data.trimScope !== undefined) updateFields.trimScope = data.trimScope;
       if (data.placement !== undefined) updateFields.placement = JSON.stringify(data.placement);
       if (data.flags !== undefined) updateFields.flags = data.flags;
       if (data.applyMode !== undefined || data.promptOnly !== undefined) {

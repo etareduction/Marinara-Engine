@@ -1,8 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
-import { seedUIState } from "./ui-state-fixture.js";
+import { isolateSyncedUISettings, prepareApp } from "./ui-state-fixture.js";
 
-const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const REMOTE = "https://remote-image.invalid";
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -27,6 +25,7 @@ async function approvedInBrowser(page: Page): Promise<string[]> {
 
 test("Message HTML holds images from other websites until the user asks", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop-chromium", "Sanitizer output is the same on every browser.");
+  await isolateSyncedUISettings(page);
   await page.goto("/", { waitUntil: "domcontentloaded" });
   const result = await page.evaluate(async (remote) => {
     const { sanitizeChatHtml } = (await import("/src/lib/chat-html.ts" as string)) as {
@@ -86,6 +85,45 @@ test("Message HTML holds images from other websites until the user asks", async 
   expect(result.allowed.style).toContain(`url(${REMOTE}/bg.png)`);
 });
 
+test("Game text keeps its wave and drops styles that would load other websites", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-chromium", "Sanitizer output is the same on every browser.");
+  const requested: string[] = [];
+  await page.route(`${REMOTE}/**`, async (route) => {
+    requested.push(route.request().url());
+    await route.fulfill({ contentType: "image/png", body: PNG });
+  });
+  await isolateSyncedUISettings(page);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const result = await page.evaluate(async (remote) => {
+    const { animateTextHtml } = (await import("/src/components/game/AnimatedText.tsx" as string)) as {
+      animateTextHtml: (html: string, enabled?: boolean) => string;
+    };
+    // A Game Master choice with its own style, beside a {wave:} tag the effects turn into per-letter delays.
+    const host = document.createElement("div");
+    host.innerHTML = animateTextHtml(
+      `<span title="Go on" style="background-image: url(${remote}/choice.png); position: fixed">Continue</span> {wave:Sing}`,
+    );
+    document.body.append(host);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    host.remove();
+    return {
+      styles: [...host.querySelectorAll("[style]")].map((element) => element.getAttribute("style")),
+      title: host.querySelector("[title]")?.getAttribute("title") ?? null,
+      waveLetters: host.querySelectorAll(".anim-text-wave > .anim-text-wave-char").length,
+    };
+  }, REMOTE);
+
+  expect(result.styles).toEqual([
+    "animation-delay:0ms",
+    "animation-delay:60ms",
+    "animation-delay:120ms",
+    "animation-delay:180ms",
+  ]);
+  expect(result.waveLetters).toBe(4);
+  expect(result.title).toBe("Go on");
+  expect(requested, "game text reaches no other site").toEqual([]);
+});
+
 test("A loaded message image stays loaded across reloads and devices", async ({ page, browser, request }, info) => {
   test.skip(info.project.name !== "desktop-chromium", "One browser covers the click-to-load flow.");
   const requested: string[] = [];
@@ -120,24 +158,7 @@ test("A loaded message image stays loaded across reloads and devices", async ({ 
       }
       await route.fulfill({ json: { value: serverSettings } });
     });
-    await seedUIState(
-      target,
-      {
-        hasCompletedOnboarding: true,
-        sidebarOpen: false,
-        rightPanelOpen: false,
-        chatHelpSeenModes: ["conversation", "roleplay", "game"],
-        trackerPanelEnabled: false,
-      },
-      "if-missing",
-    );
-    await target.addInitScript(
-      ({ id, version }) => {
-        localStorage.setItem("marinara-active-chat-id", id);
-        localStorage.setItem("marinara:whats-new:seen-version", version);
-      },
-      { id: chat.id, version },
-    );
+    await prepareApp(target, { chatId: chat.id, ui: { trackerPanelEnabled: false }, mode: "if-missing" });
     await target.goto("/", { waitUntil: "domcontentloaded" });
     await expect(target.getByText("Styled card")).toBeVisible({ timeout: 30_000 });
   };
@@ -159,6 +180,7 @@ test("A loaded message image stays loaded across reloads and devices", async ({ 
     await expect(placeholder(page, markdownUrl)).toBeVisible();
     await expect(placeholder(page, htmlUrl)).toBeVisible();
     await expect(placeholder(page, markdownUrl)).toContainText("remote-image.invalid");
+    // A fixed wait: no request may go out in this time.
     await page.waitForTimeout(500);
     expect(requested, "nothing reaches another site before a click").toEqual([]);
     await page.screenshot({ path: info.outputPath("held-images.png") });

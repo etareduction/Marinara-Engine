@@ -56,7 +56,7 @@ Marinara supports OpenAI, Anthropic, Google Gemini, OpenRouter and many more ser
 
 ## Do I have to pay to use Marinara?
 
-Marinara is free. You pay what your AI service charges. Some options cost nothing to try: **Pollinations** images need no key, **Stable Horde** is free, and the **Built-in model** runs on your computer. The subscription options use a paid plan you may already have.
+Marinara is free. You pay what your AI service charges. Some options cost nothing to try: **Pollinations** images need no key, **Stable Horde** images are free, **AI Horde** and **BeaverNet** run chat models for free (see [AI Horde](connections/providers-reference.md#ai-horde)), and the **Built-in model** runs on your computer. The subscription options use a paid plan you may already have.
 
 ## Are my API keys safe?
 
@@ -94,7 +94,7 @@ Models read only so much text at once, so old messages drop out of long chats. T
 
 ## How do I back up my data?
 
-Open **Settings → Advanced → Backup & Export** and click **Download Backup**. This saves a `.zip` of your data and uploads. To restore, use **Import Profile (JSON/ZIP)** under **Settings → Imports**. The same section can run a daily, weekly or monthly backup. See [Backing Up and Restoring](data/backup-and-restore.md).
+Open **Settings → Data → Backup & Restore** and click **Download Backup**. This saves a `.zip` of your data and uploads. To restore, click **Import Profile (JSON/ZIP)** in the same topic. The same section can run a daily, weekly or monthly backup. See [Backing Up and Restoring](data/backup-and-restore.md).
 
 ## How do extensions work, and can I import third-party code?
 

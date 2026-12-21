@@ -58,16 +58,16 @@ export function resolveStoredModelContextLimit(
   return normalizeMaxContext(params.maxContext);
 }
 
-export function modelAccessOptions<T extends ChatOptions>(options: T, policy: ModelAccessPolicy): T {
-  return policy.suppressModelParameters ? { ...options, suppressModelParameters: true } : options;
-}
-
 export function fitMessagesToModelAccessContext(args: {
   messages: ChatMessage[];
   policy: ModelAccessPolicy;
   maxTokens?: number;
   tools?: ChatOptions["tools"];
   responseFormat?: ChatOptions["responseFormat"];
+  /** A chat send: never cut the newest user message; stop with an error when it cannot fit. */
+  keepLatestUserTurn?: boolean;
+  /** Chat setting "Drop Old Messages in Steps": trimmed history leaves this many messages at a time. */
+  historyDropStep?: number;
   /** Drop history in fixed steps so its start stays the same across turns (Memory Recall). */
   stableHistoryCut?: boolean;
 }): ContextFitResult {
@@ -79,6 +79,8 @@ export function fitMessagesToModelAccessContext(args: {
       tools: args.tools,
       responseFormat: args.responseFormat,
       suppressModelParameters: false,
+      keepLatestUserTurn: args.keepLatestUserTurn,
+      historyDropStep: args.historyDropStep,
       ...(args.stableHistoryCut ? { stableHistoryCut: true } : {}),
     },
     args.policy.connectionMaxContext,
@@ -89,7 +91,7 @@ function countHistoryMessages(messages: ChatMessage[]): number {
   return messages.filter((message) => message.contextKind === "history").length;
 }
 
-/** Summarize what a context fit cut, for `generationInfo.contextFit` (slice 60, R1). */
+/** Summarize what a context fit cut, for `generationInfo.contextFit`. */
 function summarizeContextFit(originalMessages: ChatMessage[], fit: ContextFitResult): ContextFitSummary {
   const replyBudgetFrom = fit.requestedMaxTokens ?? fit.maxTokens ?? 0;
   return {
@@ -109,6 +111,8 @@ export function fitMessagesForModelAccess(args: {
   maxTokens?: number;
   tools?: ChatOptions["tools"];
   responseFormat?: ChatOptions["responseFormat"];
+  keepLatestUserTurn?: boolean;
+  historyDropStep?: number;
   stableHistoryCut?: boolean;
 }): { messages: ChatMessage[]; maxTokensForSend?: number; contextFit: ContextFitSummary } {
   const fit = fitMessagesToModelAccessContext(args);

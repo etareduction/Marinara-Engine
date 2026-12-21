@@ -1,5 +1,5 @@
 import { useCallback, useMemo } from "react";
-import type { PresentCharacter } from "@marinara-engine/shared";
+import { chatWardrobeAvatar, type PresentCharacter } from "@marinara-engine/shared";
 import { useAgentConfigs, type AgentConfigRow } from "../../../hooks/use-agents";
 import { usePersona } from "../../../hooks/use-characters";
 import {
@@ -12,6 +12,7 @@ import type { TrackerDataPanelSection } from "../../../stores/ui.store";
 import { TRACKER_FEATURED_CHARACTER_META_KEY, TRACKER_SECTION_AGENT_TYPES } from "../lib/tracker-panel.constants";
 import { normalizeMaybeJsonStringArray, normalizeStringArray, parseRecord } from "../lib/tracker-metadata";
 import { resolveSpriteExpressionState } from "../../../lib/sprite-expression-state";
+import { isSpriteLookupCharacterId } from "../lib/sprite-expressions";
 import { useTrackerSpriteLookup } from "./use-tracker-sprite-lookup";
 
 interface UseTrackerPanelModelOptions {
@@ -69,12 +70,20 @@ export function useTrackerPanelModel({
   const personaDataLookupEnabled = !!activeChatId && personaTrackerEnabled;
   const { data: messageData } = useChatMessagePeek(activeChatId, 20, spriteExpressionLookupEnabled);
   const { data: agentConfigs } = useAgentConfigs(characterTrackerLookupEnabled);
-  const { data: activePersonaData } = usePersona(personaDataLookupEnabled ? chatPersonaId : null);
+  const { data: activePersonaData } = usePersona(personaDataLookupEnabled ? chatPersonaId : null, { inChat: true });
   const previewValues = useTrackerCardColorPreviews();
-  const { characterSpriteLookup, resolveSpriteCharacterId } = useTrackerSpriteLookup({
+  const {
+    characterSpriteLookup,
+    pendingLookupIds,
+    failedLookupIds,
+    hasPendingCharacterLookups,
+    hasFailedCharacterLookups,
+    resolveSpriteCharacterId,
+  } = useTrackerSpriteLookup({
     enabled: characterTrackerLookupEnabled,
     chatCharacterIds,
     presentCharacters,
+    chatMetadata: chatMeta,
   });
   const characterTrackerConfig = useMemo(() => {
     if (!Array.isArray(agentConfigs)) return null;
@@ -100,18 +109,45 @@ export function useTrackerPanelModel({
   );
   const activePersona = useMemo(() => {
     if (!activePersonaData) return null;
-    const preview = previewValues.get(`persona:${activePersonaData.id}`);
+    // A worn item's avatar picture (#10274) stands in for the portrait, display only; an expression sprite still wins.
+    const worn = chatWardrobeAvatar(chatMeta, "persona", activePersonaData.id, activePersonaData.wardrobe);
+    const persona = worn ? { ...activePersonaData, avatarPath: worn.path } : activePersonaData;
+    const preview = previewValues.get(`persona:${persona.id}`);
     return preview
       ? {
-          ...activePersonaData,
+          ...persona,
           trackerCardColors: mergeTrackerCardPortraitFields(
             parseTrackerCardColorConfig(preview),
-            parseTrackerCardColorConfig(activePersonaData.trackerCardColors),
+            parseTrackerCardColorConfig(persona.trackerCardColors),
           ),
         }
-      : activePersonaData;
-  }, [activePersonaData, previewValues]);
+      : persona;
+  }, [activePersonaData, previewValues, chatMeta]);
   const expressionSpritesEnabled = trackerPanelUseExpressionSprites && expressionAgentEnabled;
+  const resolveCardCharacterStatus = useCallback(
+    (
+      character: PresentCharacter,
+    ): { status: "card"; characterId: string } | { status: "npc" | "pending" | "error" } => {
+      const rawId = typeof character.characterId === "string" ? character.characterId.trim() : "";
+      if (rawId && characterSpriteLookup.knownIds.has(rawId)) return { status: "card", characterId: rawId };
+      if (!isSpriteLookupCharacterId(rawId) || rawId.includes(":cast:")) return { status: "npc" };
+      if (rawId && pendingLookupIds.has(rawId)) return { status: "pending" };
+      if (rawId && failedLookupIds.has(rawId)) return { status: "error" };
+      const matched = resolveSpriteCharacterId(character);
+      if (matched && characterSpriteLookup.knownIds.has(matched)) return { status: "card", characterId: matched };
+      if (hasPendingCharacterLookups) return { status: "pending" };
+      if (hasFailedCharacterLookups) return { status: "error" };
+      return { status: "npc" };
+    },
+    [
+      characterSpriteLookup.knownIds,
+      failedLookupIds,
+      hasFailedCharacterLookups,
+      hasPendingCharacterLookups,
+      pendingLookupIds,
+      resolveSpriteCharacterId,
+    ],
+  );
 
   return {
     activePersona,
@@ -123,6 +159,7 @@ export function useTrackerPanelModel({
     expressionSpritesEnabled,
     featuredCharacterCardKeys,
     orderedTrackerSections,
+    resolveCardCharacterStatus,
     resolveSpriteCharacterId,
     spriteExpressions,
   };

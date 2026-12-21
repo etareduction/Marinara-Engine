@@ -10,7 +10,7 @@ Before you start, install a model server, start it, and load a model in it. For 
 
 1. Click **Connections** in the top bar, then click **Add**. The **Add account** window opens.
 2. Under **Chat**, click your server: **Ollama**, **LM Studio**, **KoboldCpp**, or **llama.cpp**. These tiles have the tag **Self-hosted**. For any other server, click **OpenAI-compatible address**.
-3. Check **Server address**. For the four named servers it is filled in. For another server, type its address. See the table below.
+3. Check **Server address**. For the four named servers it is filled in. For another server, type its address. See the table below. A full chat address that ends in `/chat/completions` also works. Marinara uses the part before it.
 4. Leave **API key (optional)** empty. Most local servers need no key. To name the account, type a **Name (optional)**.
 5. Click **Connect**. Marinara tests the address. **Connected** means it reached the server.
 6. What happens next depends on whether you already have a Main model. If you do not, or you opened Add from a new chat, the window shows the models your server reports. Pick one, or type a model ID in **Search or enter model ID…**, then click **Done**. If you already have a Main model, the window closes and a message says the account was added. Then click **⋯** on the account and choose **Add model**.
@@ -22,13 +22,15 @@ If it did not work:
 - **Marinara could not reach** the address. Check that the server is running and that the address and port match. **Continue anyway** saves the account without a passing test.
 - The address is on another computer. See [Reach a server on another computer](#reach-a-server-on-another-computer).
 
+For a speech server you run, such as Kokoro or AllTalk, see [Your own speech server](../media/tts-setup.md#your-own-speech-server).
+
 ## Use whatever model the server has loaded
 
 A local or self-hosted server can answer with the model it has loaded, so its account can hold a **Default** model. Default sends no model name. It always uses the model you have loaded in Ollama, LM Studio, KoboldCpp, or llama.cpp, even after you switch models there.
 
 - A new account for a server on your computer or network starts with a **Default** model.
 - To add one later, click **⋯** on the account and choose **Add model**. **Default** is the first row.
-- Use **Default** like any other model: give it a job such as **Main** in the **Jobs** box, or pick it in **Model for this chat**.
+- Use **Default** like any other model: give it a job such as **Main** on the **Jobs** page, or pick it in **Model for this chat**.
 - Click **Default** in the panel to give it its own settings, such as its parameters and prompt preset, as you would for a named model.
 
 **Default** shows for a server on your computer or your network, and for the Grok CLI, which has its own default (see [Subscription CLIs](subscription-clis.md)). A hosted API service needs a model name.

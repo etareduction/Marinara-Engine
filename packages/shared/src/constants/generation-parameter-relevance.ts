@@ -1,5 +1,7 @@
+import { REASONING_EFFORT_LEVELS } from "../types/prompt.js";
 import {
   capabilityModelId,
+  supportsMinimalReasoningEffort,
   bareCapabilityModelId,
   hasFixedCompatibleSampling,
   lacksCompatibleReasoningEffort,
@@ -44,6 +46,7 @@ export type GenerationParameterKey =
   | "maxTokens"
   | "topP"
   | "topK"
+  | "minP"
   | "frequencyPenalty"
   | "presencePenalty"
   | "reasoningEffort"
@@ -54,7 +57,7 @@ export type GenerationParameterKey =
   | "customThinkingTags"
   | "customParameters";
 
-export type StoredEffortLevel = "low" | "medium" | "high" | "xhigh" | "maximum";
+export type StoredEffortLevel = (typeof REASONING_EFFORT_LEVELS)[number];
 export type StoredVerbosityLevel = "low" | "medium" | "high";
 
 /** What a model accepts, as reported live by its provider. Every field is optional: absent means not reported. */
@@ -109,6 +112,7 @@ const ALL: GenerationParameterKey[] = [
   "maxTokens",
   "topP",
   "topK",
+  "minP",
   "frequencyPenalty",
   "presencePenalty",
   "reasoningEffort",
@@ -398,7 +402,6 @@ export function relevantGenerationParameters(context: GenerationParameterContext
   }
 
   if (caps?.samplingRejected) hide("temperature", "topP", "topK");
-  if (caps?.refusedParameters?.length) hide(...caps.refusedParameters);
   if (caps?.effortLevels && caps.effortLevels.length === 0) hide("reasoningEffort");
   if (caps?.verbosity && !caps.verbosity.supported) hide("verbosity");
   if (caps?.supportedParameters && caps.supportedParameters.length > 0) {
@@ -407,11 +410,13 @@ export function relevantGenerationParameters(context: GenerationParameterContext
       if (!listed.has(key)) hide(key);
     }
   }
+  // Min P is sent only by the built-in model and OpenAI-compatible custom servers, where they send Top K. Anthropic and
+  // Google send Top K but not Min P. A refusal hides only the setting it names, so it comes after.
+  if (hidden.has("topK") || (provider !== "custom" && provider !== "local_sidecar")) hide("minP");
+  if (caps?.refusedParameters?.length) hide(...caps.refusedParameters);
 
   return new Set(ALL.filter((key) => !hidden.has(key)));
 }
-
-const STORED_EFFORT_LEVELS: StoredEffortLevel[] = ["low", "medium", "high", "xhigh", "maximum"];
 
 /**
  * The effort buttons to offer, named the way the provider names them.
@@ -467,12 +472,16 @@ export function reasoningEffortChoices(
     return offWorks ? [off, ...levels] : levels;
   }
 
+  const levels =
+    context.selected === "minimal" || supportsMinimalReasoningEffort(provider, model)
+      ? REASONING_EFFORT_LEVELS
+      : REASONING_EFFORT_LEVELS.filter((level) => level !== "minimal");
   if (!provider) {
-    return [off, ...STORED_EFFORT_LEVELS.map((level) => ({ value: level, label: level }))];
+    return [off, ...levels.map((level) => ({ value: level, label: level }))];
   }
 
   const groups = new Map<string, StoredEffortLevel[]>();
-  for (const level of STORED_EFFORT_LEVELS) {
+  for (const level of levels) {
     const sent = resolveProviderReasoningEffort({ provider, model, reasoningEffort: level }) ?? level;
     const group = groups.get(sent) ?? [];
     group.push(level);

@@ -14,6 +14,7 @@ import { getSpriteExpressionForCharacter } from "../lib/sprite-expressions";
 import { FeaturedCharacterTrackerCard } from "./character-card/FeaturedCharacterTrackerCard";
 import { AddRowButton, EmptySection, SectionIconButton } from "./controls/SectionControls";
 import { useTrackerLockContext } from "./TrackerLockContext";
+import { TrackerPicturePicker } from "./TrackerPicturePicker";
 
 const CHARACTER_SECTIONS: TrackerDataPanelSection[] = ["characters"];
 
@@ -49,6 +50,7 @@ export function TrackerWindowCharacters({
     characterTrackerSettings,
     expressionSpritesEnabled,
     featuredCharacterCardKeys,
+    resolveCardCharacterStatus,
     resolveSpriteCharacterId,
     spriteExpressions,
     trackerStatIconOverrides,
@@ -74,19 +76,21 @@ export function TrackerWindowCharacters({
     addCharacter,
     removeCharacter,
     updateCharacter,
-    avatarFileInputRef,
     generateAvatar,
-    handleAvatarFileInputChange,
-    openAvatarUpload,
+    openPicturePicker,
+    picturePicker,
+    revertScenePortrait,
   } = useTrackerMutations({
     activeChatId: chatId,
     customFields: [],
     personaStats: [],
+    personaPools: [],
     presentCharacters: characters,
     quests: [],
     patchField,
     patchPlayerStats,
     removeFeaturedCharacterCard,
+    resolveCardCharacterStatus,
   });
   const updateAgent = useUpdateAgent();
   const autoGenerateAvatars = characterTrackerSettings.autoGenerateAvatars === true;
@@ -178,6 +182,8 @@ export function TrackerWindowCharacters({
         >
           {characters.map((character, index) => {
             const spriteCharacterId = resolveSpriteCharacterId(character);
+            const cardLookupStatus = resolveCardCharacterStatus(character).status;
+            const cardLookupPending = cardLookupStatus === "pending" || cardLookupStatus === "error";
             return (
               <div key={`${chatId}-${character.characterId}-${index}`} className="@container min-w-0">
                 <FeaturedCharacterTrackerCard
@@ -206,23 +212,20 @@ export function TrackerWindowCharacters({
                   characterIndex={index}
                   deleteMode={deleteMode}
                   addMode={addMode}
-                  onUploadAvatar={() => openAvatarUpload(index)}
+                  onUploadAvatar={cardLookupPending ? undefined : () => openPicturePicker(index)}
                   onGeneratePortrait={
-                    canGeneratePortraits ? (includeOutfit) => generateAvatar(index, includeOutfit) : undefined
+                    canGeneratePortraits && !cardLookupPending
+                      ? (includeOutfit) => generateAvatar(index, includeOutfit)
+                      : undefined
                   }
+                  onRevertScenePortrait={() => revertScenePortrait(index)}
                 />
               </div>
             );
           })}
         </div>
       )}
-      <input
-        ref={avatarFileInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={handleAvatarFileInputChange}
-      />
+      {picturePicker && <TrackerPicturePicker {...picturePicker} />}
     </div>
   );
 }

@@ -1,8 +1,7 @@
-// ──────────────────────────────────────────────
 // ConnectionGroup — a Connection card: a heading that folds the card (name, model count, host, one status
-// word), its ⋯ menu ("Edit connection" first) and its model well.
-// ──────────────────────────────────────────────
-import { useEffect, useState, type ComponentProps, type HTMLAttributes, type ReactNode } from "react";
+// word), its ⋯ menu ("Edit connection" first) and its model well. What is left on the account shows on the
+// Connection's page; the card only warns when it is gone or nearly gone.
+import { useEffect, useId, useState, type ComponentProps, type HTMLAttributes, type ReactNode } from "react";
 import { ConnectionModelList } from "./ConnectionModelList";
 import { ServiceRow } from "./ServiceRow";
 import { getConnectionIdentity, modelKindOf, modelSubtitle } from "../../lib/connection-identity";
@@ -10,6 +9,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Folder,
   ListChecks,
   KeyRound,
   MoreHorizontal,
@@ -22,10 +22,12 @@ import {
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import {
   isChatProvider,
   isLocalAuthProvider,
   PROVIDERS,
+  supportsSubscriptionUsageWidget,
   type APIProvider,
   type ConnectionAccountListItem,
 } from "@marinara-engine/shared";
@@ -34,6 +36,7 @@ import {
   useConnections,
   useDeleteConnection,
   useMoveConnection,
+  useSubscriptionUsage,
   useTestConnection,
   type CachedCatalogFacts,
 } from "../../hooks/use-connections";
@@ -50,13 +53,14 @@ import { useUIStore } from "../../stores/ui.store";
 import { openAddModels } from "../../lib/add-connection";
 import { cn } from "../../lib/utils";
 import { ContextMenu } from "../ui/ContextMenu";
+import { useContextMenu } from "../../hooks/use-context-menu";
 import { showConfirmDialog } from "../../lib/app-dialogs";
 import { Modal } from "../ui/Modal";
 import { CompactUsageMeter } from "./SubscriptionUsageWidget";
 import { resolveUsageConnection } from "../../lib/connection-filters";
 import { SMALL_ACTION } from "./DeviceDetail";
 import { MODEL_TEXT_INSET } from "./connection-row-layout";
-import { balanceWord } from "./ConnectionBalance";
+import { balanceWarning } from "../../lib/connection-balance-warning";
 import { useFolderChooser } from "./ConnectionFolderGroup";
 import {
   confirmAccountDelete,
@@ -202,6 +206,9 @@ export function ConnectionGroup({
   dragBindings,
   draggedIds,
   modelDragProps,
+  panelSelectionMode,
+  folderLabel,
+  onChooseFolder,
 }: {
   account: ConnectionAccountListItem;
   rows: ConnectionRowData[];
@@ -220,14 +227,19 @@ export function ConnectionGroup({
   /** Drag bindings for a Model row of this card; `pick` is the checked set in select mode. */
   modelDragProps?: (row: ConnectionRowData, pick: string[] | null) => ComponentProps<typeof ModelRow>["rowProps"];
   dragBindings?: HTMLAttributes<HTMLDivElement> & Record<`data-${string}`, string | undefined>;
+  /** Toolbar-level multi-select is active on the parent panel; keeps card-level model selection exclusive. */
+  panelSelectionMode?: boolean;
+  /** The card's folder, shown under the menu's Folder item, which moves the whole account (#10799). */
+  folderLabel?: string;
+  onChooseFolder?: () => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const voiceRowId = useVoiceRowId();
   const openModal = useUIStore((s) => s.openModal);
   const updateAccount = useUpdateConnectionAccount();
-  // Services with a balance endpoint show what is left on line 2; a failed check shows nothing there.
+  // Services with a balance endpoint warn when little or nothing is left; a failed check says nothing.
   const { data: balanceData } = useConnectionBalance(account.id, account.state === "ok" && !!account.balanceSource);
-  const balance = balanceWord(balanceData?.balance, t, i18n.resolvedLanguage);
+  const lowBalance = balanceWarning(balanceData?.balance);
   const removeAccount = useDeleteConnectionAccount();
   const duplicateAccount = useDuplicateConnectionAccount();
   const { data: accounts } = useConnectionAccounts();
@@ -251,6 +263,7 @@ export function ConnectionGroup({
   const testFailure = useUIStore((state) => state.connectionTestFailures[account.id]);
   const testErrorCode = useUIStore((state) => state.connectionTestErrorCodes[account.id]);
   const [menu, setMenu] = useState<MenuAt | null>(null);
+  const accountContextMenu = useContextMenu<void>({ surface: "library" });
   // Cost badges read this Connection's saved model list (one request per card, answered from the server's copy).
   const [catalog] = useCachedCatalogFacts([rows.map((row) => row.id)]);
   const usage = resolveUsageConnection([account], account.id);
@@ -260,8 +273,9 @@ export function ConnectionGroup({
   const firstRow = chatRow ?? rows[0] ?? null;
   const addModels = () => openAddModels({ accountId: account.id, connectionId: chatRow?.id });
   const rolesOf = (row: ConnectionRowData) => modelRoleLabels(row, t, voiceRowId);
-  const editAccount = () => openModal("connection-account", { accountId: account.id });
-  const replaceKey = () => openModal("connection-account", { accountId: account.id, replaceKey: true });
+  const editAccount = () => openModal("connection-account", { accountId: account.id, stepAside: true });
+  const replaceKey = () =>
+    openModal("connection-account", { accountId: account.id, replaceKey: true, stepAside: true });
   const runTest = () =>
     firstRow &&
     test.mutate(firstRow.id, {
@@ -278,9 +292,13 @@ export function ConnectionGroup({
       await deleteAccountModels(deletionRows);
       await removeAccount.mutateAsync(account.id);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("connections.accounts.editor.deleteFailed"));
+      toastError(error, t("connections.accounts.editor.deleteFailed"));
     }
   };
+  // Leave card-level model selection when the panel enters toolbar Select mode so only one selection state is active.
+  useEffect(() => {
+    if (panelSelectionMode) setPicked(null);
+  }, [panelSelectionMode]);
   // A drag move takes Models out of this card: forget them, and leave select mode when none are left.
   useEffect(() => {
     if (!picked) return;
@@ -305,7 +323,7 @@ export function ConnectionGroup({
         try {
           await each(row);
         } catch (error) {
-          console.warn("Bulk Connection action failed", row.id, error);
+          console.warn("[connections] Bulk Connection action failed", row.id, error);
           failed.push(row);
         }
       }
@@ -352,7 +370,8 @@ export function ConnectionGroup({
   const endpoint = identity.endpoint;
   // No starred models yet: the card says nothing rather than "0 starred" while every job lists the account's catalog.
   const count = visibleRows.length ? t("connections.list.starred", { count: visibleRows.length }) : undefined;
-  const modelsId = `connection-models-${account.id}`;
+  // Per card: a split card (#10799) lists the same account next to its home card.
+  const modelsId = `connection-models-${useId()}`;
   // One status word: Ready is plain text; Needs key and Off are the word itself as the fix.
   const keyRejected = testErrorCode === "AUTH_REJECTED";
   const testLabel = keyRejected ? t("connections.accounts.lastTestFailedLabel") : t("connections.accounts.testFailed");
@@ -382,6 +401,20 @@ export function ConnectionGroup({
                 run: runTest,
               }
             : null;
+  // A key or test problem outranks the balance: only a Connection that works says its credit is running out.
+  // A subscriber's pay-as-you-go credit can be 0 while the plan covers their models, so an active plan means no
+  // warning. Asked by what the service offers, not by whether its meter shows; the meter reads the same query.
+  const { data: plan } = useSubscriptionUsage(
+    firstRow?.id ?? null,
+    supportsSubscriptionUsageWidget(account.provider) && !!lowBalance && account.state === "ok",
+  );
+  const planActive = !!plan && "active" in plan && plan.active;
+  const warning =
+    lowBalance && !planActive && account.state === "ok" && !testFailure
+      ? t(`connections.balance.warning.${lowBalance}`)
+      : null;
+  const headingName = [heading, accountLabel, endpoint, count].filter(Boolean).join(", ");
+  const statusWord = testFailure ? testLabel : account.state !== "ok" ? state : warning;
   return (
     <div
       {...dragBindings}
@@ -392,8 +425,9 @@ export function ConnectionGroup({
           "rounded-xl ring-1 ring-[var(--primary)]/25 hover:bg-[var(--primary)]/10 hover:ring-[var(--primary)]/60",
       )}
       data-connection-account-id={account.id}
-      data-drag-id={account.id}
-      data-drag-order-id={account.id}
+      // A split card (#10799) brings its own drag id.
+      data-drag-id={dragBindings?.["data-drag-id"] ?? account.id}
+      data-drag-order-id={dragBindings ? dragBindings["data-drag-order-id"] : account.id}
       data-drag-kind="connection"
       aria-label={account.name}
     >
@@ -403,8 +437,7 @@ export function ConnectionGroup({
         count={count}
         state={testFailure ? "needs_key" : fix ? undefined : account.state}
         stateLabel={testFailure ? testLabel : state}
-        billing={account.billing}
-        balance={balance}
+        warning={warning}
         hint={testFailure ? t("connections.accounts.lastTestFailed", { reason: testFailure }) : undefined}
         tile={tile}
         onPictureClick={onPictureClick}
@@ -414,16 +447,15 @@ export function ConnectionGroup({
         // The heading is the fold.
         data-connections-toggle={account.id}
         onClick={onToggle}
+        onContextMenu={(event) => {
+          if (accountContextMenu.open(event, undefined)) {
+            setMenu(null);
+          }
+        }}
         aria-expanded={open}
-        aria-controls={modelsId}
-        aria-label={
-          account.state === "ok" && !testFailure
-            ? [heading, accountLabel, endpoint, count, balance].filter(Boolean).join(", ")
-            : t("connections.list.rowLabel", {
-                name: [heading, accountLabel, endpoint, count, balance].filter(Boolean).join(", "),
-                state: testFailure ? testLabel : state,
-              })
-        }
+        // The model list is only in the page while it shows.
+        aria-controls={open && !picked ? modelsId : undefined}
+        aria-label={statusWord ? t("connections.list.rowLabel", { name: headingName, state: statusWord }) : headingName}
         end={
           <>
             {fix && (
@@ -440,7 +472,7 @@ export function ConnectionGroup({
               aria-haspopup="menu"
               aria-expanded={!!menu}
             >
-              <MoreHorizontal size="1rem" />
+              <MoreHorizontal size="1rem" aria-hidden />
             </button>
             {/* Last, like the upstream headings' chevrons below it. The heading button is the keyboard and screen
             reader fold; this is a second pointer target for the same toggle. */}
@@ -453,12 +485,16 @@ export function ConnectionGroup({
           </>
         }
       />
-      {menu && (
+      {(menu || accountContextMenu.menu) && (
         <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          autoFocus={menu.keyboard}
-          onClose={() => setMenu(null)}
+          x={menu ? menu.x : accountContextMenu.menu!.x}
+          y={menu ? menu.y : accountContextMenu.menu!.y}
+          targetDocument={menu ? undefined : accountContextMenu.menu?.targetDocument}
+          autoFocus={menu ? menu.keyboard : false}
+          onClose={() => {
+            setMenu(null);
+            accountContextMenu.close();
+          }}
           items={[
             {
               label: t("connections.accounts.editor.editTitle"),
@@ -488,8 +524,10 @@ export function ConnectionGroup({
             {
               label: t("connections.accounts.select.start"),
               icon: <ListChecks size="0.75rem" />,
-              disabled: rows.length < 2,
-              onSelect: () => setPicked(new Set()),
+              disabled: rows.length < 2 || Boolean(panelSelectionMode),
+              onSelect: () => {
+                if (!panelSelectionMode) setPicked(new Set());
+              },
             },
             {
               label: t("connections.accounts.duplicate"),
@@ -502,6 +540,16 @@ export function ConnectionGroup({
                   onError: (error) => toast.error(t("connections.accounts.duplicateFailed", { error: error.message })),
                 }),
             },
+            ...(onChooseFolder
+              ? [
+                  {
+                    label: t("connections.folders.folder"),
+                    hint: folderLabel,
+                    icon: <Folder size="0.75rem" />,
+                    onSelect: onChooseFolder,
+                  },
+                ]
+              : []),
             {
               // Off in one step: its models stop running and chats fall back, without opening the editor.
               label: t(account.enabled ? "connections.accounts.turnOff" : "connections.accounts.turnOn"),

@@ -1,19 +1,31 @@
-// ──────────────────────────────────────────────
 // Library pickers: the preset field and the lorebook window, shared by the New Chat wizards,
 // the Chat Settings drawer and the profile builder. They are the generic picker fields
 // (PickerField.tsx) over the Presets / Lorebooks panels' folders, with each item's picture
 // like character rows show avatars.
-// ──────────────────────────────────────────────
 import { useMemo, type RefObject } from "react";
-import { BookOpen, FileText } from "lucide-react";
-import { useTranslation } from "react-i18next";
+import { BookOpen, FileText, Layers } from "lucide-react";
+import { useEngineTranslation } from "../../localization/use-engine-translation";
 import { useLibraryFolders } from "../../hooks/use-library-folders";
 import { resolvePresetArtwork } from "../../lib/preset-artwork";
 import type { AvatarCrop } from "@marinara-engine/shared";
-import { cn, getAvatarCropStyle } from "../../lib/utils";
-import { PICKER_ROW_ART, PickerField, PickerListField, PickerListWindow, type PickerListItem } from "./PickerField";
+import { Avatar } from "./Avatar";
+import { cn } from "../../lib/utils";
+import {
+  PICKER_ROW_ART,
+  PickerField,
+  PickerListField,
+  PickerListWindow,
+  PickerTileArt,
+  type PickerListItem,
+} from "./PickerField";
 
-export type LibraryPreset = { id: string; name: string; author?: string | null; imagePath?: string | null };
+export type LibraryPreset = {
+  id: string;
+  name: string;
+  description?: string | null;
+  author?: string | null;
+  imagePath?: string | null;
+};
 export type LibraryLorebook = {
   id: string;
   name: string;
@@ -40,10 +52,13 @@ export function LibraryArt({
   className?: string;
 }) {
   return (
-    <span
-      aria-hidden="true"
+    <Avatar
+      src={src}
+      crop={crop}
+      size="lg"
+      shape="rounded"
+      loading="lazy"
       className={cn(
-        "relative flex shrink-0 items-center justify-center overflow-hidden",
         src
           ? "bg-[var(--muted)]"
           : kind === "preset"
@@ -51,35 +66,27 @@ export function LibraryArt({
             : "bg-gradient-to-br from-amber-400 to-orange-500 text-white",
         className,
       )}
-    >
-      {src ? (
-        <img
-          src={src}
-          alt=""
-          loading="lazy"
-          className="h-full w-full object-cover"
-          style={getAvatarCropStyle(crop)}
-          draggable={false}
-        />
-      ) : kind === "preset" ? (
-        <FileText size="0.875rem" />
-      ) : (
-        <BookOpen size="0.875rem" />
-      )}
-    </span>
+      fallback={kind === "preset" ? <FileText size="0.875rem" /> : <BookOpen size="0.875rem" />}
+    />
   );
 }
 
 // The Lorebooks panel's OFF mark. A switched-off book stays pickable: a fixed source or a write
 // target uses it anyway, so the mark only says why it is quiet in chats.
 export function LorebookOffBadge() {
-  const { t } = useTranslation();
+  const { t } = useEngineTranslation();
   return (
     <span className="shrink-0 rounded bg-[var(--muted)]/50 px-1 py-0.5 text-[0.5625rem] text-[var(--muted-foreground)]">
       {t("ui.panels.lorebookrow.off")}
     </span>
   );
 }
+
+// Lorebooks stay one line; a preset with a description gets it as the second line.
+const presetDescription = (item: LibraryFieldItem, kind: "preset" | "lorebook") => {
+  const description = kind === "preset" ? (item as LibraryPreset).description?.trim() : undefined;
+  return description ? { subtitle: description, searchText: description } : {};
+};
 
 const offBadge = (item: { enabled?: boolean; disabledReason?: string }) =>
   item.enabled === false && item.disabledReason === undefined ? <LorebookOffBadge /> : undefined;
@@ -112,13 +119,15 @@ function LibraryPickerField({
   noneLabel,
   ...rest
 }: LibraryFieldProps & { kind: "preset" | "lorebook"; items: readonly LibraryFieldItem[] }) {
-  const { t } = useTranslation();
+  const { t } = useEngineTranslation();
   const { data: folders } = useLibraryFolders(kind === "preset" ? "presets" : "lorebooks");
   const items = useMemo(
     () =>
       source.map((item) => ({
         id: item.id,
         label: item.name,
+        // A preset's description is the row's second line, and the search finds by it (like a Select option).
+        ...presetDescription(item, kind),
         disabledReason: item.disabledReason,
         badge: kind === "lorebook" ? offBadge(item as LibraryLorebook) : undefined,
         icon: (
@@ -192,7 +201,7 @@ export function LorebookPickerWindow({
   onAdd: (ids: string[]) => void;
   onClose: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t } = useEngineTranslation();
   const { data: folders } = useLibraryFolders("lorebooks");
   const items = useLorebookItems(lorebooks);
   return (
@@ -202,6 +211,7 @@ export function LorebookPickerWindow({
       items={items}
       folders={folders}
       selectedIds={selectedIds}
+      showSelectedPills
       onToggle={onToggle}
       onAdd={onAdd}
       onClose={onClose}
@@ -212,6 +222,66 @@ export function LorebookPickerWindow({
   );
 }
 
+// The saved lorebook sets (#9672), made in the Lorebooks panel. Picking one replaces the field's lorebooks with the
+// set's; the set is only read, so what the user then adds or removes here never changes it. The trigger names the
+// set while the field holds exactly its lorebooks. Hidden until there is a set.
+function LorebookSetPicker({
+  lorebooks,
+  selectedIds,
+  onApply,
+  triggerClassName,
+  disabled,
+}: {
+  lorebooks: readonly LibraryLorebook[];
+  selectedIds: readonly string[];
+  onApply: (ids: string[]) => void;
+  triggerClassName: string;
+  disabled?: boolean;
+}) {
+  const { t } = useEngineTranslation();
+  const { data: sets } = useLibraryFolders("lorebook-sets");
+  const { items, setBooks, current } = useMemo(() => {
+    const available = new Set(lorebooks.map((book) => book.id));
+    const selected = new Set(selectedIds);
+    const setBooks = new Map<string, string[]>();
+    let current = "";
+    for (const set of sets ?? []) {
+      // A set can name a lorebook this field doesn't offer (hidden from the library, not loaded yet).
+      const ids = set.itemIds.filter((id) => available.has(id));
+      setBooks.set(set.id, ids);
+      const matches = ids.length > 0 && ids.length === selected.size && ids.every((id) => selected.has(id));
+      if (!current && matches) current = set.id;
+    }
+    const items = (sets ?? []).map((set) => ({
+      id: set.id,
+      label: set.name,
+      subtitle: t("lorebook.sets.lorebookCount", { count: setBooks.get(set.id)?.length ?? 0 }),
+      icon: <PickerTileArt type="lorebooks" icon={Layers} />,
+    }));
+    return { items, setBooks, current };
+  }, [lorebooks, selectedIds, sets, t]);
+
+  if (!sets?.length) return null;
+  return (
+    <div className="space-y-1">
+      <PickerField
+        value={current}
+        items={items}
+        ariaLabel={t("lorebook.sets.pick.label")}
+        missingLabel={t("lorebook.sets.pick.placeholder")}
+        triggerClassName={triggerClassName}
+        triggerData={{ "data-lorebook-set-trigger": "" }}
+        disabled={disabled}
+        onChange={(id) => onApply(setBooks.get(id) ?? [])}
+        searchLabel={t("lorebook.sets.pick.search")}
+        emptyLabel={t("lorebook.sets.empty")}
+        noMatchesLabel={t("ui.lorebooks.linkedresourcepicker.noMatches")}
+      />
+      <p className="text-[0.625rem] text-[var(--muted-foreground)]">{t("lorebook.sets.pick.hint")}</p>
+    </div>
+  );
+}
+
 // A several-lorebooks field (New Chat lorebook step, agents' fixed sources, the profile builder): a
 // trigger that opens the lorebook window, with the picked lorebooks listed under it, a remove button each.
 export function LorebookListField({
@@ -219,6 +289,7 @@ export function LorebookListField({
   selectedIds,
   onToggle,
   onAdd,
+  onApplySet,
   triggerClassName,
   ariaLabel,
   keepMissing,
@@ -228,6 +299,8 @@ export function LorebookListField({
   selectedIds: readonly string[];
   onToggle: (id: string) => void;
   onAdd: (ids: string[]) => void;
+  /** Offers the saved lorebook sets above the field; picking one replaces the selection with these ids. */
+  onApplySet?: (ids: string[]) => void;
   /** The field look of the surface it sits in. */
   triggerClassName: string;
   /** Names the trigger, when a visible label isn't tied to it. */
@@ -236,10 +309,10 @@ export function LorebookListField({
   keepMissing?: boolean;
   disabled?: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t } = useEngineTranslation();
   const { data: folders } = useLibraryFolders("lorebooks");
   const items = useLorebookItems(lorebooks);
-  return (
+  const field = (
     <PickerListField
       items={items}
       folders={folders}
@@ -259,5 +332,18 @@ export function LorebookListField({
       emptyLabel={t("ui.panels.lorebookspanel.noLorebooksYet")}
       noMatchesLabel={t("ui.lorebooks.linkedresourcepicker.noMatches")}
     />
+  );
+  if (!onApplySet) return field;
+  return (
+    <div className="space-y-2">
+      <LorebookSetPicker
+        lorebooks={lorebooks}
+        selectedIds={selectedIds}
+        onApply={onApplySet}
+        triggerClassName={triggerClassName}
+        disabled={disabled}
+      />
+      {field}
+    </div>
   );
 }

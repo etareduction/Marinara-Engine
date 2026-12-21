@@ -1,12 +1,17 @@
-import { SETTINGS_TABS, type MariHeldChange, type ProfessorMariAskContext } from "@marinara-engine/shared";
+import {
+  SETTINGS_TABS,
+  type MariHeldChange,
+  type MariSuggestionChip,
+  type ProfessorMariAskContext,
+} from "@marinara-engine/shared";
 import { chatResultType, recordFaceResultType, resourceResultType, type ResultType } from "./command-icons";
 
 export type ProfessorMariPresentationState =
   "empty" | "working" | "composing" | "history" | "completed" | "waiting-approval" | "broken";
 
-/** Slice 67: an already-applied change's optional Keep/Undo is not a question; only real approvals wait on you. */
+/** An already-applied change's optional Keep/Undo is not a question; only real approvals wait on you. */
 /**
- * Slice 71 (F1): whether a review still waits on you. An applied change only offers Undo, so it does
+ * Whether a review still waits on you. An applied change only offers Undo, so it does
  * not; a delete is applied too, but its rows stay hidden until you choose Delete or Put back, so it does.
  * Install, file and legacy approvals always wait.
  */
@@ -27,7 +32,7 @@ export function countBlockingReviews(reviews: readonly Parameters<typeof isMariR
 }
 
 /**
- * Slice 71 (N3): what Accept on a held change would do, from the saved commands (never her prose). One
+ * What Accept on a held change would do, from the saved commands (never her prose). One
  * command: update (with the fields it sets), create, delete, or a plain change; several: how many and
  * their names. `nameOf` resolves a record id the command named only by id.
  */
@@ -79,7 +84,7 @@ export function resolveProfessorMariPresentationState({
   hasActionResult: boolean;
   messageCount: number;
 }): ProfessorMariPresentationState {
-  // R14: a new run or a retry answers the failure, so a stale error never reads as "broken" while she works.
+  // A new run or a retry answers the failure, so a stale error never reads as "broken" while she works.
   if (!working && (hasRecovery || hasWorkspaceError)) return "broken";
   if (pendingReviewCount > 0) return "waiting-approval";
   if (working) return "working";
@@ -109,13 +114,13 @@ export type ProfessorMariContextFacetKind = "resource" | "chat" | "field" | "set
 export interface ProfessorMariContextFacet {
   kind: ProfessorMariContextFacetKind;
   text: string;
-  /** Q6: what the resource, chat or settings page is, so its chip shows that kind's icon. */
+  /** What the resource, chat or settings page is, so its chip shows that kind's icon. */
   type?: ResultType;
 }
 
 /**
  * Every facet a handoff context carries, so the composer chip and the chip
- * left on a sent message (C2) can render the same list instead of picking
+ * left on a sent message can render the same list instead of picking
  * one field to show.
  */
 export function professorMariContextFacets(
@@ -123,7 +128,7 @@ export function professorMariContextFacets(
 ): ProfessorMariContextFacet[] {
   if (!context) return [];
   const facets: ProfessorMariContextFacet[] = [];
-  // UX-24: the open chat picked as the resource ("Current chat: X") is already the chat facet.
+  // The open chat picked as the resource ("Current chat: X") is already the chat facet.
   const resourceIsActiveChat = context.resource?.kind === "chat" && context.resource.id === context.activeChat?.id;
   if (context.resource?.label && !resourceIsActiveChat)
     facets.push({ kind: "resource", text: context.resource.label, type: resourceResultType(context.resource.kind) });
@@ -141,7 +146,7 @@ export function professorMariContextFacets(
 }
 
 /**
- * M7 (R22 made visible): before Send the chip shows only a name; the chat's
+ * Before Send the chip shows only a name; the chat's
  * messages, the error text and the field's value are read when you send.
  */
 export function professorMariFacetSendsContentLater(kind: ProfessorMariContextFacetKind): boolean {
@@ -188,7 +193,7 @@ export function shouldShowProfessorMariConnectionHint({
 }
 
 /**
- * D1: an arrival door (⌘J, the pull, the drag, Home's "Ask Professor Mari") should still show the
+ * An arrival door (⌘J, the pull, the drag, Home's "Ask Professor Mari") should still show the
  * arrival — appended at the bottom of the transcript — when Mari's own chat already has history,
  * not only on an empty chat. Gated the same way the empty-state arrival already is: a real chat is
  * selected and its history has actually loaded (never mid-load, never for a different chat).
@@ -267,7 +272,7 @@ export function summarizeDeleteReview<C extends { table: string; action: string 
 }
 
 /**
- * R10: what a turn's reviews show, as keys: `review:<id>` and `<type>:<record id>` for every record in
+ * What a turn's reviews show, as keys: `review:<id>` and `<type>:<record id>` for every record in
  * their previews. See `withoutReviewedResults`.
  */
 export function reviewRecordKeys(
@@ -282,7 +287,7 @@ export function reviewRecordKeys(
 }
 
 /**
- * R10: one row per record. An action result that a review in the same turn already shows (its own
+ * One row per record. An action result that a review in the same turn already shows (its own
  * review, or the same record) is dropped; the review row stands for both and carries the Undo.
  */
 export function withoutReviewedResults<R extends { reviewId?: string; resource: { kind: string; id: string } }>(
@@ -294,4 +299,47 @@ export function withoutReviewedResults<R extends { reviewId?: string; resource: 
       !(result.reviewId && reviewed.has(`review:${result.reviewId}`)) &&
       !reviewed.has(`${resourceResultType(result.resource.kind)}:${result.resource.id}`),
   );
+}
+
+export interface MariSuggestionActionTargets {
+  chats?: readonly { id: string }[];
+  characters?: readonly { id: string }[];
+  personas?: readonly { id: string }[];
+  lorebooks?: readonly { id: string }[];
+  presets?: readonly { id: string }[];
+  agents?: readonly { id: string; type?: string }[];
+  capabilityAgents?: readonly { id: string }[];
+}
+
+/**
+ * Drop suggestion-card navigation actions when the target id is missing from the loaded app lists
+ * (e.g. a deleted record or hallucinated id), so clicking asks Mari instead of closing her window.
+ */
+export function withValidSuggestionAction(
+  chip: MariSuggestionChip,
+  targets: MariSuggestionActionTargets,
+): MariSuggestionChip {
+  const { action } = chip;
+  if (!action || action.kind === "panel") return chip;
+  let valid = false;
+  if (action.kind === "chat" || action.kind === "peek-prompt") {
+    valid = targets.chats?.some((chat) => chat.id === action.chatId) ?? false;
+  } else if (action.kind === "start-chat") {
+    valid = targets.characters?.some((character) => character.id === action.characterId) ?? false;
+  } else if (action.kind === "resource") {
+    if (action.resource === "character") {
+      valid = targets.characters?.some((character) => character.id === action.id) ?? false;
+    } else if (action.resource === "persona") {
+      valid = targets.personas?.some((persona) => persona.id === action.id) ?? false;
+    } else if (action.resource === "lorebook") {
+      valid = targets.lorebooks?.some((lorebook) => lorebook.id === action.id) ?? false;
+    } else if (action.resource === "preset") {
+      valid = targets.presets?.some((preset) => preset.id === action.id) ?? false;
+    } else if (action.resource === "agent") {
+      valid =
+        (targets.agents?.some((agent) => agent.id === action.id || agent.type === action.id) ?? false) ||
+        (targets.capabilityAgents?.some((agent) => agent.id === action.id) ?? false);
+    }
+  }
+  return valid ? chip : { ...chip, action: undefined };
 }

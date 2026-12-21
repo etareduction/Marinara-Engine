@@ -1,14 +1,13 @@
-// ──────────────────────────────────────────────
 // The ruleset builder: make a small ruleset in a form, or open one it made before
 //
 // A freeform sheet with real dice is a small ruleset: how a check rolls, what it is rolled against,
 // the stats and skills it reads, and what play spends and fills. The form asks for those, and the
 // shared builder writes an ordinary ruleset, which is saved like an imported one. Everything a ruleset
 // gets comes with it: the sheet, the Engine's dice, the narrator's teaching, Game Mode.
-// ──────────────────────────────────────────────
 import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { GripVertical, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import {
   RULESET_BUILDER_DEFAULT_SHEET_GUIDANCE,
@@ -26,6 +25,7 @@ import {
   type RulesetBuilderDicePreset,
   type RulesetBuilderColumnType,
   type RulesetBuilderDisplay,
+  type RulesetBuilderRankDisplay,
   type RulesetBuilderDraft,
   type RulesetBuilderList,
 } from "@marinara-engine/shared";
@@ -109,6 +109,8 @@ const PROMPT_FIELDS = [
 const COLUMN_TYPES: RulesetBuilderColumnType[] = ["text", "number", "check"];
 
 const DISPLAYS = ["counter", "bar", "dots"] as const;
+/** How the sheet shows a skill's rank; "value", its check value, is what none means. */
+const RANK_DISPLAYS = ["value", "label", "dots", "roman", "number"] as const;
 
 /** How the sheet draws a pool or track: the number alone, a fill bar, or a row of dots. */
 function DisplayPicker({
@@ -404,7 +406,7 @@ export function RulesetBuilderModal({
       onSaved?.(saved.rulesetId);
       onClose();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : localizeUi("rulesetBuilder.saveFailed"));
+      toastError(error, localizeUi("rulesetBuilder.saveFailed"));
     } finally {
       setSaving(false);
     }
@@ -740,6 +742,24 @@ export function RulesetBuilderModal({
               </div>
             )}
           </SortableRows>
+          <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-[var(--foreground)]">
+            <span>{localizeUi("rulesetBuilder.rankDisplay")}</span>
+            <Select
+              value={draft.rankDisplay ?? "value"}
+              label={localizeUi("rulesetBuilder.rankDisplay")}
+              onChange={(next) =>
+                set({ rankDisplay: next === "value" ? undefined : (next as RulesetBuilderRankDisplay) })
+              }
+              className={cn(INPUT, "w-auto flex-1 sm:w-48 sm:flex-none")}
+              options={RANK_DISPLAYS.map((display) => ({
+                value: display,
+                label: localizeUi(`rulesetBuilder.rankDisplays.${display}`),
+              }))}
+            />
+          </div>
+          <p className="text-[0.6875rem] leading-snug text-[var(--muted-foreground)]">
+            {localizeUi("rulesetBuilder.rankDisplayHelp")}
+          </p>
           <label className="flex items-center gap-2 pt-1 text-xs text-[var(--foreground)]">
             <Checkbox checked={draft.practice === true} onChange={(event) => set({ practice: event.target.checked })} />
             {localizeUi("rulesetBuilder.practice")}

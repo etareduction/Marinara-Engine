@@ -9,13 +9,16 @@ export function CardFieldWand({
   disabled,
   loading,
   field,
+  tooltip,
 }: {
   label: string;
   onGenerate: () => void;
   disabled: boolean;
   loading: boolean;
-  /** The field it writes. Public Face has its own tooltip: it has no word range. */
+  /** The field it writes. Public Face and the image tags have their own tooltips: no word range. */
   field?: CardFieldGenerationKey;
+  /** Its own tooltip instead of the card field's (the wardrobe item wand, #10461). */
+  tooltip?: string;
 }) {
   const { t } = useTranslation();
   return (
@@ -26,9 +29,12 @@ export function CardFieldWand({
       aria-label={t("ui.cardFields.generate", { field: label })}
       aria-busy={loading}
       title={
-        field === "publicFace"
+        tooltip ??
+        (field === "publicFace"
           ? t("ui.cardFields.publicFace.generateTooltip")
-          : t("ui.cardFields.generateTooltip", { field: label })
+          : field === "imageAppearance"
+            ? t("ui.cardFields.imageTags.generateTooltip")
+            : t("ui.cardFields.generateTooltip", { field: label }))
       }
       className="mari-editor-action inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg disabled:cursor-not-allowed disabled:opacity-50"
     >

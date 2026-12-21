@@ -1,12 +1,13 @@
 ---
-name: Interactive onboarding
-description: Read before writing, editing, reviewing or debugging a character's interactive onboarding: its persona template and questions.
+name: Player Setup (interactive onboarding)
+description: Read before writing, editing, reviewing or debugging a character's Player Setup (interactive onboarding): its persona template and questions.
 ---
 
-# Interactive onboarding
+# Player Setup
 
-Purpose: build or change a character's **interactive onboarding** — the persona template and
-questions a player answers when a Roleplay chat with this card starts. The answers become the
+Purpose: build or change a character's **Player Setup** (called interactive onboarding before; the card's
+`onboarding` block) — the persona template and
+questions a player answers when a Roleplay or Conversation chat with this card starts. The answers become the
 player's persona.
 
 Actions: `character.onboarding.get` and `character.onboarding.update` (one card at a time), plus
@@ -21,8 +22,9 @@ User-facing reference: `docs_read docs/characters/interactive-onboarding.md`.
 - **Persona questions** — `variables[]`. Every answer lands in the template and the result is an
   ordinary persona the player can keep, edit, or delete.
 - **Character questions** — `cardVariables[]`. Every answer is saved as a chat variable, and the
-  card's **own** description, personality, backstory, appearance or scenario read it. One card, a
-  different value in each chat: nobody edits or forks the card per player.
+  card's **own** description, personality, backstory, appearance or scenario read it, or its
+  Convo tab About me (`aboutMe`) and behavior for Conversation chats. One card, a different value
+  in each chat: nobody edits or forks the card per player.
 - `enabled` — set `true` whenever you write a block. A card with the switch off keeps its fields
   but never asks.
 
@@ -40,8 +42,8 @@ false for those answers — say which.
 
 ## Workflow
 
-1. **Read both halves, then the lore.** `character.get` for the card's own five fields (what a
-   character question can reach) and its `lorebooks` — the books linked to the card plus the one it
+1. **Read both halves, then the lore.** `character.get` for the card's own five fields and its Convo tab
+   About me (`aboutMe`) and behavior (what a character question can reach) and its `lorebooks` — the books linked to the card plus the one it
    owns, each marked `attached: "linked"` or `"owned"` — then `character.onboarding.get` for
    `onboarding`, `errors`, `warnings` and `samplePersona`. If `onboarding` is `null`, `note` says
    whether the card has none or carries a block the editor cannot read (a full replacement fixes the
@@ -62,7 +64,7 @@ false for those answers — say which.
 4. **Check the two lists against their own readers before you write:**
    - a persona question is asked only while a template field reads its `{{name}}` (or another
      question's option value does), and a character question only while one of the card's own five
-     fields reads it; anything unread is skipped with a warning;
+     fields, its About me or its behavior reads it; anything unread is skipped with a warning;
    - every `{{variableName}}` in a template field must match a persona question exactly
      (case-sensitive). The validator only checks the template side, so the card side is yours: a
      `{{name}}` in a card field with no character question is not reported;
@@ -78,8 +80,8 @@ false for those answers — say which.
    because the card text it is checked against does not carry the `{{name}}` yet. With no
    character questions, skip the card patch.
    When the output limit is small (your workspace rules say so, or a reply was cut at it), send the card patch and the block in separate replies, the patch first, and the block
-   only once the patch has applied (its `readBack`, or the user's Accept when it is held). The block
-   itself cannot go in parts, since each question list you send replaces the whole list: keep it short.
+   only once the patch has applied (its `readBack`, or the user's Accept when it is held). Create the initial block compactly, then add further questions with questionOps.
+   Add a question with questionOps instead of resending the list.
 6. **Write with `apply: true`** and a one-sentence `reason` that says what the player gets ("Players
    build their newcomer with a few questions when a chat starts"). The result is a change card the
    user reviews; the template itself is not applied to any existing chat. Report the shape in one or
@@ -93,10 +95,23 @@ false for those answers — say which.
 
 ## Updating an existing block
 
-The update **merges**: top-level keys you send replace, keys you omit stay, and a `variables` or
-`cardVariables` list you send replaces that **whole list**. So to change one question, read the
-block, edit that question, and send the complete list. To switch onboarding off, send
-`{ "enabled": false }` — that keeps everything else. To start over, send a full block.
+Use top-level `questionOps` alongside `onboarding` to change individual questions. Read the
+stored block first. Each of `variables` and `cardVariables` accepts `add`, `update`, `remove`
+and `after`. Updates match `id` first, otherwise `variableName`, and preserve omitted fields.
+A sent `options` array replaces that question's options. To rename, select by id and send the new
+variableName. Operations run update, remove, add. Add appends by default. Set `after` to an
+existing question's name or id to insert the entire add batch immediately after it.
+
+```text
+{"action":"character.onboarding.update","characterId":"<id>","questionOps":{"variables":{"add":[{"variableName":"hobby","question":"Your hobby?"}],"after":"player"}},"reason":"Adds a hobby question after the name.","apply":true,"onboarding":{"description":"{{player}}, a {{origin}} newcomer to Queen Ayrene's court.{{#if origin == Northern}} Raised in the ice ports, unafraid of storms.{{/if}} Hobby: {{hobby}}."}}
+```
+
+Top-level onboarding fields replace when sent, and omitted fields stay. A sent whole question list
+replaces that list for full rewrites. Send either the whole list or questionOps for a given
+list in one call. questionOps requires an existing readable block. An unknown or ambiguous selector
+is refused with available names. When removing a persona question, send corrected template fields in onboarding alongside questionOps.
+For character questions, remove the reference from the card with character.update first.
+To switch onboarding off, send `{ "enabled": false }`. To start over, send a full block.
 
 ## Question and option fields
 
@@ -169,6 +184,6 @@ Warnings do not block the save, but they mean a question does nothing:
 
 - `Question "X" isn't used in any of the five template fields, so players won't be asked it.` → put
   `{{X}}` in a template field.
-- `Character question "X" isn't used in the card's description, personality, backstory, appearance
-or scenario, so it is skipped.` → `character.update` the card field to read `{{X}}`, then send the
+- `Character question "X" isn't used in the card's description, personality, backstory, appearance,
+scenario, About me or behavior, so it is skipped.` → `character.update` the card field to read `{{X}}`, then send the
   block again.

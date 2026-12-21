@@ -7,15 +7,11 @@
 // with a foreign embeddings host behind does not bring it back as a second Connection at the next start, and
 // "Make it my Main model" keeps the fallback flag.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { startFakeProvider } from "./fixtures/fake-provider.js";
+import { makeTempStore } from "./fixtures/temp-store.js";
 
-const dir = mkdtempSync(join(tmpdir(), "marinara-chat-model-override-"));
-process.env.DATA_DIR = dir;
-process.env.FILE_STORAGE_DIR = join(dir, "storage");
+const store = makeTempStore("chat-model-override");
 process.env.NODE_ENV = "test";
 process.env.MARINARA_LITE = "true";
 process.env.LOG_LEVEL = "silent";
@@ -23,7 +19,7 @@ process.env.LOG_LEVEL = "silent";
 process.env.PROVIDER_LOCAL_URLS_ENABLED = "true";
 const requireServer = createRequire(new URL("../../packages/server/package.json", import.meta.url));
 const Fastify = requireServer("fastify") as typeof import("fastify").default;
-const { getDB, closeDB } = await import("../../packages/server/src/db/connection.js");
+const { getDB } = await import("../../packages/server/src/db/connection.js");
 const { generateRoutes } = await import("../../packages/server/src/routes/generate.routes.js");
 const { chatsRoutes } = await import("../../packages/server/src/routes/chats.routes.js");
 const { connectionAccountsRoutes } = await import("../../packages/server/src/routes/connection-accounts.routes.js");
@@ -40,10 +36,8 @@ const { GENERATION_FALLBACK_HEADER } =
   await import("../../packages/server/src/services/generation/fallback-notification.js");
 
 const servedModels: string[] = [];
-const provider = createServer(async (request, response) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk));
-  const body = JSON.parse(Buffer.concat(chunks).toString());
+const provider = await startFakeProvider((_request, response, rawBody) => {
+  const body = JSON.parse(rawBody);
   servedModels.push(body.model);
   response.writeHead(200, { "content-type": "text/event-stream" });
   response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Hello." } }] })}\n\n`);
@@ -94,10 +88,7 @@ const generate = async (chatId: string, connectionId?: string) => {
 const rowOf = async (id: string) => (await connections.getById(id))!;
 
 try {
-  await new Promise<void>((done) => provider.listen(0, "127.0.0.1", done));
-  const address = provider.address();
-  assert(address && typeof address === "object");
-  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  const baseUrl = `${provider.origin}/v1`;
   const makeAccount = async (name: string, model: string) => {
     const created = await app.inject({
       method: "POST",
@@ -146,6 +137,20 @@ try {
   assert.deepEqual(state.recent, [{ connectionId: primary.connectionId }]);
   assert.equal(await rowCount(), rowsBefore, "a pick saves no Model");
   assert.deepEqual(await generate(chat.id), { served: ["catalog-model"], notice: null });
+  // #10223: the Effective line previews the pick as generation sends it, without the saved Model's output cap.
+  await connections.update(primary.connectionId, { maxTokensOverride: 500 });
+  const previewMaxTokens = async (chatId?: string) => {
+    const preview = await app.inject({
+      method: "POST",
+      url: "/api/generate/parameters",
+      payload: { connectionId: primary.connectionId, ...(chatId ? { chatId } : {}) },
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    return preview.json().parameters.maxTokens.value;
+  };
+  assert.equal(await previewMaxTokens(), 500, "the saved Model alone keeps its cap");
+  assert.equal(await previewMaxTokens(chat.id), 4000, "the chat's pick uses the catalog's limit");
+  await connections.update(primary.connectionId, { maxTokensOverride: null });
   // A Random pick that lands on the chat's Model runs that Model, not this chat's catalog pick.
   await connections.update(primary.connectionId, { useForRandom: true });
   assert.deepEqual((await generate(chat.id, "random")).served, ["primary-model"]);
@@ -175,6 +180,28 @@ try {
     { connectionId: savedId, override: null, recent: [{ connectionId: primary.connectionId }, catalogPick] },
   );
   assert.equal((await setModel(chat.id, { connectionId: "no-such-model" })).statusCode, 404);
+
+  // A Model change clears only a recorded Model deletion. A fresh chat gains no deletedModel key, or the setup
+  // wizard's Cancel reads the chat as edited and keeps it (home-setup-cancel-loading).
+  {
+    const fresh = await chats.create({ name: "Fresh", mode: "roleplay", characterIds: [], connectionId: null });
+    assert(fresh);
+    const metadataOf = async (id: string) => {
+      const row = (await chats.getById(id))!;
+      return (typeof row.metadata === "string" ? JSON.parse(row.metadata) : (row.metadata ?? {})) as Record<
+        string,
+        unknown
+      >;
+    };
+    const patchModel = (connectionId: string) =>
+      app.inject({ method: "PATCH", url: `/api/chats/${fresh.id}`, payload: { connectionId } });
+    assert.equal((await patchModel(main.connectionId)).statusCode, 200);
+    assert.equal("deletedModel" in (await metadataOf(fresh.id)), false, "nothing to clear on a fresh chat");
+    await chats.patchMetadata(fresh.id, { deletedModel: "Gone model" });
+    assert.equal((await patchModel(primary.connectionId)).statusCode, 200);
+    assert.equal((await metadataOf(fresh.id)).deletedModel, null, "a recorded deletion is still cleared");
+    await chats.remove(fresh.id);
+  }
 
   // Setting the chat's Model another way drops the pick; a pick bound to another Model is ignored.
   await setModel(chat.id, { connectionId: primary.connectionId, model: "catalog-model" });
@@ -299,8 +326,6 @@ try {
   console.log("Chat model override regression passed.");
 } finally {
   await app.close();
-  provider.closeAllConnections();
-  await new Promise<void>((done) => provider.close(() => done()));
-  await closeDB();
-  rmSync(dir, { recursive: true, force: true });
+  await provider.close();
+  await store.remove();
 }

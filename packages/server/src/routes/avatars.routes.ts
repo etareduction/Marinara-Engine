@@ -1,40 +1,53 @@
-// ──────────────────────────────────────────────
-// Routes: Avatar file serving
-// ──────────────────────────────────────────────
 import type { FastifyInstance } from "fastify";
-import { existsSync, mkdirSync, writeFileSync } from "fs";
-import { basename, join } from "path";
+import { basename } from "../platform/host-path.js";
 import { z } from "zod";
-import { parseAgentSettingsRecord } from "@marinara-engine/shared";
+import { parseAgentSettingsRecord, readImageAppearanceOverride, readImageNegativeTags } from "@marinara-engine/shared";
 import { logger } from "../lib/logger.js";
-import { DATA_DIR } from "../utils/data-dir.js";
-import { isAllowedImageBuffer, resolveInside } from "../utils/security.js";
+import { makeFolderSync, pathExists } from "../platform/files.js";
+import { openMediaStore } from "../platform/media-store.js";
+import { realPathInAppFolder } from "../utils/app-folder.js";
+import { parseJsonRecord } from "../utils/large-json.js";
+import { isAllowedImageBuffer } from "../utils/security.js";
 import { sendValidatedMediaFile, validateImageAssetFile } from "../utils/media-file-security.js";
+import { avatarImageService } from "../services/avatars/generation/generation-context.js";
+import { resolveImageConnectionFallback } from "../services/generation/media-connection-fallback.js";
+import { imageConnectionTakesReferencePicture } from "../services/image/image-generation.js";
 import { parseThumbnailWidth, resolveThumbPath } from "../services/image/image-thumbnail.js";
+import {
+  readPreferredCharacterReferenceImage,
+  suppressesReferencePromptLine,
+} from "../services/image/illustrator-references.js";
 import { npcAvatarSlug } from "../services/game/npc-avatar-utils.js";
+import { saveTrackerPortrait } from "../services/game/tracker-npc-portraits.js";
 import {
   generateTrackerPortrait,
   TrackerPortraitConflictError,
+  trackerPortraitRewriteOption,
   trackerPortraitStyleProfileId,
 } from "../services/image/tracker-portrait.js";
 import { createAgentsStorage } from "../services/storage/agents.storage.js";
+import { createCharacterGalleryStorage } from "../services/storage/character-gallery.storage.js";
+import { createCharactersStorage } from "../services/storage/characters.storage.js";
 import { createChatsStorage } from "../services/storage/chats.storage.js";
+import { createConnectionsStorage } from "../services/storage/connections.storage.js";
 import { notFound } from "../utils/not-found.js";
 
 const trackerPortraitRequestSchema = z.object({
+  characterId: z.string().trim().min(1).max(200).optional(),
   name: z.string().trim().min(1).max(200),
   appearance: z.string().nullish(),
   outfit: z.string().nullish(),
+  mood: z.string().nullish(),
   includeOutfit: z.boolean(),
   debugMode: z.boolean().optional(),
 });
 
-const AVATAR_DIR = join(DATA_DIR, "avatars");
-const NPC_AVATAR_DIR = join(AVATAR_DIR, "npc");
+const avatars = openMediaStore("avatars");
+const npcAvatars = openMediaStore("npcAvatars");
 
 function ensureDir() {
-  if (!existsSync(AVATAR_DIR)) {
-    mkdirSync(AVATAR_DIR, { recursive: true });
+  if (!pathExists(avatars.root)) {
+    makeFolderSync(avatars.root);
   }
 }
 
@@ -76,8 +89,8 @@ export async function avatarsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "Invalid filename" });
     }
 
-    const filePath = resolveInside(AVATAR_DIR, filename);
-    if (!existsSync(filePath)) {
+    const filePath = avatars.pathOf(filename);
+    if (!avatars.existsSync(filename)) {
       return notFound(reply, "Not found");
     }
 
@@ -88,7 +101,7 @@ export async function avatarsRoutes(app: FastifyInstance) {
     // MB, and dozens of them at once held up every other request on a phone or tablet.
     // Falls back to the original on any miss.
     const requestedWidth = parseThumbnailWidth((req.query as { w?: string }).w);
-    const thumbPath = requestedWidth ? await resolveThumbPath(filePath, requestedWidth) : null;
+    const thumbPath = requestedWidth ? await resolveThumbPath(avatars, filename, requestedWidth, image) : null;
     const preview = thumbPath ? await validateImageAssetFile(thumbPath, basename(thumbPath)) : null;
     if (preview) await image.handle.close().catch(() => undefined);
 
@@ -107,8 +120,9 @@ export async function avatarsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "Invalid path" });
     }
 
-    const filePath = resolveInside(NPC_AVATAR_DIR, chatId, filename);
-    if (!existsSync(filePath)) {
+    const path = `${chatId}/${filename}`;
+    const filePath = npcAvatars.pathOf(path);
+    if (!npcAvatars.existsSync(path)) {
       return notFound(reply, "Not found");
     }
 
@@ -121,10 +135,14 @@ export async function avatarsRoutes(app: FastifyInstance) {
     });
   });
 
-  /** Upload an NPC avatar (base64 data URL). */
+  /** Upload an NPC avatar or per-scene card portrait (base64 data URL). */
   app.post("/npc/:chatId", async (req, reply) => {
     const { chatId } = req.params as { chatId: string };
-    const { name, avatar } = req.body as { name: string; avatar: string };
+    const { name, avatar, scenePortrait } = req.body as {
+      name: string;
+      avatar: string;
+      scenePortrait?: boolean;
+    };
 
     if (!isValidFilename(chatId)) {
       return reply.status(400).send({ error: "Invalid chatId" });
@@ -145,20 +163,32 @@ export async function avatarsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "Invalid character name" });
     }
 
-    const npcDir = join(NPC_AVATAR_DIR, chatId);
-    if (!existsSync(npcDir)) mkdirSync(npcDir, { recursive: true });
-
     const hintedExt = `.${dataUrl.subtype.replace("+xml", "")}`;
     const imageBuffer = Buffer.from(dataUrl.encoded, "base64");
     const image = isAllowedImageBuffer(imageBuffer, hintedExt);
     if (!image) {
       return reply.status(400).send({ error: "Unsupported or invalid avatar image" });
     }
-    const filename = `${safeName}.${image.ext}`;
-    const filePath = resolveInside(npcDir, filename);
-    writeFileSync(filePath, imageBuffer);
+    const isScenePortrait = scenePortrait === true;
+    const filename = isScenePortrait
+      ? `scene-${safeName}-${crypto.randomUUID().slice(0, 8)}.${image.ext}`
+      : `${safeName}.${image.ext}`;
+    const path = `${chatId}/${filename}`;
+    // The chat's folder, and a link at the name, must really be inside the avatar folder, as api.media's
+    // saveChatAvatar checks: a chat folder that links elsewhere would take the picture out of the data folder.
+    try {
+      realPathInAppFolder(npcAvatars.root, npcAvatars.pathOf(path));
+    } catch {
+      return reply.status(400).send({ error: "This chat's avatar folder leads out of the data folder" });
+    }
+    if (isScenePortrait) await saveTrackerPortrait(path, imageBuffer);
+    else npcAvatars.writeSync(path, imageBuffer);
 
-    return reply.send({ avatarPath: `/api/avatars/npc/${chatId}/${filename}?v=${Date.now()}` });
+    return reply.send({
+      avatarPath: isScenePortrait
+        ? `/api/avatars/npc/${chatId}/${filename}`
+        : `/api/avatars/npc/${chatId}/${filename}?v=${Date.now()}`,
+    });
   });
 
   /** Generate a new Character Tracker portrait from the look, and the outfit when asked. */
@@ -174,21 +204,95 @@ export async function avatarsRoutes(app: FastifyInstance) {
     const chat = await createChatsStorage(app.db).getById(chatId);
     if (!chat) return notFound(reply, "Chat not found");
     const tracker = await createAgentsStorage(app.db).getByType("character-tracker");
-    const connectionId = parseAgentSettingsRecord(tracker?.settings).imageConnectionId;
+    const trackerSettings = parseAgentSettingsRecord(tracker?.settings);
+    const connectionId = trackerSettings.imageConnectionId;
     if (typeof connectionId !== "string" || !connectionId.trim()) {
       return reply.status(400).send({ error: "Choose an image connection for the Character Tracker first." });
+    }
+    const requestedCharacterId = body.data.characterId?.trim() || null;
+    const card = requestedCharacterId
+      ? await createCharactersStorage(app.db).getById(requestedCharacterId, chat.id)
+      : null;
+    if (requestedCharacterId && !card) {
+      return notFound(reply, "Character card not found");
+    }
+    const isCardScenePortrait = !!card;
+    const chatMeta = parseAgentSettingsRecord(chat.metadata);
+    let characterInput: {
+      name: string;
+      imageAppearance?: string | null;
+      appearance?: string | null;
+      outfit?: string | null;
+      mood?: string | null;
+    } = body.data;
+    let referenceImage: string | undefined;
+    let referenceLine: string | null = null;
+    let negativeTags: string | null = null;
+    if (card) {
+      const cardData = parseJsonRecord(card.data);
+      const extensions = parseJsonRecord(cardData.extensions);
+      const imageAppearance = readImageAppearanceOverride(extensions, null);
+      negativeTags = readImageNegativeTags(extensions);
+      const trackerLook =
+        typeof body.data.appearance === "string" && body.data.appearance.trim() ? body.data.appearance : null;
+      const cardLook =
+        (typeof extensions.appearance === "string" && extensions.appearance.trim() ? extensions.appearance : null) ??
+        (typeof cardData.appearance === "string" && cardData.appearance.trim() ? cardData.appearance : null);
+      characterInput = {
+        name: body.data.name,
+        imageAppearance,
+        // Card prose appearance is only a fallback when the card's Image Appearance override is off.
+        appearance: imageAppearance ? trackerLook : (trackerLook ?? cardLook),
+        outfit: body.data.outfit,
+        mood: body.data.mood,
+      };
+      if (trackerSettings.useCardReferenceInPortraits === true) {
+        const connections = createConnectionsStorage(app.db);
+        const connection = await connections.getWithKey(connectionId);
+        if (connection) {
+          const service = avatarImageService(connection);
+          const providerInfo = {
+            ...service,
+            imageService: connection.imageService ?? undefined,
+            imageGenerationSource:
+              (connection as { imageGenerationSource?: string | null }).imageGenerationSource ?? undefined,
+          };
+          if (imageConnectionTakesReferencePicture(service)) {
+            const fallback = await resolveImageConnectionFallback(connections, connection.id);
+            const ref = await readPreferredCharacterReferenceImage({
+              characterId: card.id,
+              avatarPath: card.avatarPath ?? null,
+              characterSheetImageId:
+                typeof extensions.characterSheetImageId === "string" ? extensions.characterSheetImageId : null,
+              useCharacterSheetAsReference: extensions.useCharacterSheetAsReference === true,
+              characterGallery: createCharacterGalleryStorage(app.db),
+            });
+            if (ref) {
+              referenceImage = ref.base64;
+              if (!suppressesReferencePromptLine(providerInfo, fallback)) {
+                referenceLine = `Use the attached reference image of ${body.data.name} only to preserve facial likeness and character identity; follow the written prompt for outfit, expression, and scene details.`;
+              }
+            }
+          }
+        }
+      }
     }
     try {
       const avatarPath = await generateTrackerPortrait({
         db: app.db,
         connectionId,
         chatId: chat.id,
-        styleProfileId: trackerPortraitStyleProfileId(parseAgentSettingsRecord(chat.metadata)),
-        character: body.data,
+        styleProfileId: trackerPortraitStyleProfileId(chatMeta),
+        character: characterInput,
         includeOutfit: body.data.includeOutfit,
+        uniqueFilename: isCardScenePortrait,
+        referenceImage,
+        referenceLine,
+        negativeTags,
+        rewritePrompt: trackerPortraitRewriteOption(trackerSettings, chatMeta, chat.connectionId),
         debugMode: body.data.debugMode,
       });
-      return reply.send({ avatarPath: `${avatarPath}?v=${Date.now()}` });
+      return reply.send({ avatarPath: isCardScenePortrait ? avatarPath : `${avatarPath}?v=${Date.now()}` });
     } catch (err) {
       logger.warn(err, '[character-tracker] Failed to generate a portrait for "%s"', body.data.name);
       // Provider and file errors stay in the log; they can carry upstream text or local paths.

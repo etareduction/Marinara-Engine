@@ -6,6 +6,7 @@ import type {
   NovelAiDefaults,
 } from "../types/image-generation-defaults.js";
 import { normalizeCustomRequestHeaders } from "../schemas/prompt.schema.js";
+import { isJsonRecord } from "../utils/json-record.js";
 
 export const IMAGE_DEFAULTS_STORAGE_KEY = "imageGeneration";
 export const IMAGE_GENERATION_DEFAULTS_VERSION = 1 as const;
@@ -49,8 +50,8 @@ export const DEFAULT_NOVELAI_DEFAULTS: NovelAiDefaults = {
   negativePromptPrefix: "",
   sampler: "k_euler_ancestral",
   noiseSchedule: "karras",
-  steps: 28,
-  promptGuidance: 6,
+  steps: null,
+  promptGuidance: null,
   promptGuidanceRescale: 0,
   undesiredContentPreset: 0,
   dynamicResolutionBySubjectCount: true,
@@ -58,7 +59,33 @@ export const DEFAULT_NOVELAI_DEFAULTS: NovelAiDefaults = {
   styleReferenceImage: null,
   styleReferenceStrength: 0.6,
   styleReferenceFidelity: 0.5,
+  referenceType: "character&style",
+  referenceBudget: null,
+  settingsVersion: 2,
 };
+
+/** The steps and prompt guidance (scale) the Engine sent to every NovelAI model before automatic settings. */
+const LEGACY_NOVELAI_STEPS = 28;
+const LEGACY_NOVELAI_PROMPT_GUIDANCE = 6;
+
+/**
+ * NovelAI's own defaults for a model, from its web client: what an automatic Steps or Prompt
+ * guidance sends. Every model from V3 on samples with Euler Ancestral, a Karras schedule and no guidance rescale,
+ * which DEFAULT_NOVELAI_DEFAULTS already are. 23 steps stays inside Opus's free generations (28 steps or fewer).
+ */
+export function novelAiRecommendedSettings(model: string | null | undefined): {
+  steps: number;
+  promptGuidance: number;
+} {
+  const id = (model?.trim() || "nai-diffusion-4-5-full").toLowerCase();
+  if (id.startsWith("nai-diffusion-5-full-medium")) return { steps: 14, promptGuidance: 7 };
+  if (id.startsWith("nai-diffusion-5")) return { steps: 23, promptGuidance: 7 };
+  if (id.startsWith("nai-diffusion-4-5")) return { steps: 23, promptGuidance: 5 };
+  if (id.startsWith("nai-diffusion-4")) return { steps: 23, promptGuidance: 5.5 };
+  if (id.startsWith("nai-diffusion-furry-3")) return { steps: 23, promptGuidance: 6.2 };
+  if (id.startsWith("nai-diffusion-3")) return { steps: 23, promptGuidance: 5 };
+  return { steps: LEGACY_NOVELAI_STEPS, promptGuidance: 10 };
+}
 
 export const SD_WEBUI_SAMPLER_OPTIONS = [
   { value: "", label: "Automatic / backend default" },
@@ -186,7 +213,7 @@ function normalizeImageGenerationProfileValue(
   rawProfile: unknown,
   service: ImageDefaultsService,
 ): ImageGenerationDefaultsProfile {
-  if (!isRecord(rawProfile)) {
+  if (!isJsonRecord(rawProfile)) {
     return createDefaultImageGenerationProfile(service);
   }
 
@@ -202,7 +229,7 @@ function normalizeImageGenerationProfileValue(
     profile.novelai = normalizeNovelAiDefaults(rawProfile.novelai);
   }
 
-  const customHeaders = normalizeCustomRequestHeaders(isRecord(rawProfile) ? rawProfile.customHeaders : undefined);
+  const customHeaders = normalizeCustomRequestHeaders(isJsonRecord(rawProfile) ? rawProfile.customHeaders : undefined);
   if (customHeaders) profile.customHeaders = customHeaders;
 
   return profile;
@@ -288,7 +315,7 @@ function unwrapSingleLineBracketedFragment(fragment: string): string {
 }
 
 function normalizeAutomatic1111Defaults(rawDefaults: unknown): Automatic1111Defaults {
-  const raw = isRecord(rawDefaults) ? rawDefaults : {};
+  const raw = isJsonRecord(rawDefaults) ? rawDefaults : {};
   return {
     promptPrefix: readString(raw.promptPrefix, DEFAULT_AUTOMATIC1111_DEFAULTS.promptPrefix),
     negativePromptPrefix: readString(raw.negativePromptPrefix, DEFAULT_AUTOMATIC1111_DEFAULTS.negativePromptPrefix),
@@ -303,7 +330,7 @@ function normalizeAutomatic1111Defaults(rawDefaults: unknown): Automatic1111Defa
 }
 
 function normalizeComfyUiDefaults(rawDefaults: unknown): ComfyUiDefaults {
-  const raw = isRecord(rawDefaults) ? rawDefaults : {};
+  const raw = isJsonRecord(rawDefaults) ? rawDefaults : {};
   return {
     promptPrefix: readString(raw.promptPrefix, DEFAULT_COMFYUI_DEFAULTS.promptPrefix),
     negativePromptPrefix: readString(raw.negativePromptPrefix, DEFAULT_COMFYUI_DEFAULTS.negativePromptPrefix),
@@ -325,7 +352,7 @@ function normalizeComfyUiDefaults(rawDefaults: unknown): ComfyUiDefaults {
 export function normalizeComfyUiLoraSettings(rawLoras: unknown): ComfyUiDefaults["loras"] {
   if (!Array.isArray(rawLoras)) return [];
   return rawLoras.slice(0, 5).map((entry) => {
-    const raw = isRecord(entry) ? entry : {};
+    const raw = isJsonRecord(entry) ? entry : {};
     return {
       model: readString(raw.model, "").trim(),
       strength: readNumber(raw.strength, 1, COMFYUI_LORA_STRENGTH_MIN, COMFYUI_LORA_STRENGTH_MAX),
@@ -346,15 +373,25 @@ export function buildComfyUiLoraWorkflowReplacements(
   return replacements;
 }
 
+/** A nullable number setting: null when unset, not a number, or the legacy built-in value it was saved with. */
+function readSetting(value: unknown, legacyDefault: number | null, read: (value: number) => number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value === legacyDefault) return null;
+  return read(value);
+}
+
 function normalizeNovelAiDefaults(rawDefaults: unknown): NovelAiDefaults {
-  const raw = isRecord(rawDefaults) ? rawDefaults : {};
+  const raw = isJsonRecord(rawDefaults) ? rawDefaults : {};
+  // Saved before automatic settings: the editor wrote the built-in 28 steps and guidance 6 by itself.
+  const legacy = raw.settingsVersion !== 2;
   return {
     promptPrefix: readString(raw.promptPrefix, DEFAULT_NOVELAI_DEFAULTS.promptPrefix),
     negativePromptPrefix: readString(raw.negativePromptPrefix, DEFAULT_NOVELAI_DEFAULTS.negativePromptPrefix),
     sampler: readString(raw.sampler, DEFAULT_NOVELAI_DEFAULTS.sampler),
     noiseSchedule: readString(raw.noiseSchedule, DEFAULT_NOVELAI_DEFAULTS.noiseSchedule),
-    steps: readInteger(raw.steps, DEFAULT_NOVELAI_DEFAULTS.steps, 1, 150),
-    promptGuidance: readNumber(raw.promptGuidance, DEFAULT_NOVELAI_DEFAULTS.promptGuidance, 0, 30),
+    steps: readSetting(raw.steps, legacy ? LEGACY_NOVELAI_STEPS : null, (value) => readInteger(value, 23, 1, 150)),
+    promptGuidance: readSetting(raw.promptGuidance, legacy ? LEGACY_NOVELAI_PROMPT_GUIDANCE : null, (value) =>
+      readNumber(value, 7, 0, 30),
+    ),
     promptGuidanceRescale: readNumber(raw.promptGuidanceRescale, DEFAULT_NOVELAI_DEFAULTS.promptGuidanceRescale, 0, 1),
     undesiredContentPreset: readInteger(
       raw.undesiredContentPreset,
@@ -380,11 +417,10 @@ function normalizeNovelAiDefaults(rawDefaults: unknown): NovelAiDefaults {
       0,
       1,
     ),
+    referenceType: raw.referenceType === "character" ? "character" : DEFAULT_NOVELAI_DEFAULTS.referenceType,
+    referenceBudget: readNullableInteger(raw.referenceBudget, DEFAULT_NOVELAI_DEFAULTS.referenceBudget, 0, 16),
+    settingsVersion: 2,
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function readString(value: unknown, fallback: string): string {

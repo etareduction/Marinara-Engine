@@ -32,11 +32,13 @@ Most often it is one of these three:
 
 More causes:
 
-- **Proxy or tunnel on the same machine.** A reverse proxy or tunnel on the same machine needs the login. Direct Tailscale traffic is trusted by default. Tailscale Serve or Funnel and nginx's default HTTP/1.0 `proxy_pass` count as relayed and need the login. Same-host Docker bridge traffic is trusted only while no login, `IP_ALLOWLIST` or `TRUSTED_AUTH_PROXY` is set.
+- **Proxy or tunnel on the same machine.** A reverse proxy or tunnel on the same machine needs the login, and it must add a forwarding header such as `X-Forwarded-For`. nginx and HAProxy do not add one by default; see [Add a forwarding header](REMOTE_ACCESS.md#add-a-forwarding-header). Direct Tailscale traffic is trusted by default. Tailscale Serve or Funnel count as relayed and need the login. Same-host Docker bridge traffic is trusted only while no login, `IP_ALLOWLIST` or `TRUSTED_AUTH_PROXY` is set.
 - **Custom name for this computer.** A name mapped to `127.0.0.1` in `/etc/hosts` counts as relayed. Use `localhost`, `127.0.0.1`, the machine's hostname or a `*.localhost` name instead.
 - **Too many wrong passwords.** Wait 15 minutes, then sign in. Forgot the password? Run `node scripts/reset-login.mjs` in the Marinara folder on the computer that runs Marinara. In Docker, run `docker exec <container> node scripts/reset-login.mjs`. Restarting the server also lets it try again.
 - **Untrusted request host.** For a public or reverse-proxy domain, add its exact hostname to `TRUSTED_HOSTS` in `.env`. Direct IP addresses stay accepted.
-- **Risky actions blocked** (backups, clearing data, updates) from that device. On the server's own computer, open **Settings → Advanced → Admin Access** and click **Make admin secret**, or set `ADMIN_SECRET` in the server `.env`. Type the secret into **Admin Access** on the other device and click **Save**.
+- **Asked to sign in on a local name.** A device in `IP_ALLOWLIST`, on Tailscale or let in by a [private-network bypass](REMOTE_ACCESS.md#private-network-bypass-reference) flag skips the password only when it opens Marinara by an IP address, this computer's own name or a name in `TRUSTED_HOSTS`. Other `.local`, `.home.arpa` and single-label names need the login. Open Marinara by its IP address, or add the name to `TRUSTED_HOSTS` in `.env`. In Docker, add the LAN name you use. The server log names the device and the name.
+- **Too many wrong admin secrets.** After 10 different wrong admin secrets in 15 minutes, risky actions from that device fail with **429 Too Many Requests**. Wait 15 minutes, or restart the server, then enter the right secret in **Admin Access**.
+- **Risky actions blocked** (backups, clearing data, updates) from that device. On the server's own computer, open **Settings → Advanced → Server & Updates → Admin Access** and click **Make admin secret**, or set `ADMIN_SECRET` in the server `.env`. Type the secret into **Admin Access** on the other device and click **Save**.
 
 See [Remote Access](REMOTE_ACCESS.md) and the [FAQ](FAQ.md). If you were locked out after an update, see [Locked out after updating](REMOTE_ACCESS.md#locked-out-after-updating).
 
@@ -79,7 +81,7 @@ Problems right after an update, in plain words first:
 The server runs but the browser shows a blank page, or the app looks old after an update. The browser holds a cached copy of the web app.
 
 1. Hard refresh.
-2. If that does not help, open **Settings → Advanced → Updates** and click **Refresh App**.
+2. If that does not help, open **Settings → Advanced → Server & Updates** and click **Refresh App**.
 
 **Refresh App** clears the browser's service worker (a background script that caches the app) and cache, then reloads. It does not change your data or update the server. To update the app itself, see [Upgrading Marinara Engine](UPGRADING.md).
 
@@ -105,7 +107,7 @@ Marinara blocks obvious downgrades. The launcher skips an auto-update that would
 
 If you updated and then went back to an older version, restore the backup you made before the update. See [Downgrading to an older version](UPGRADING.md#downgrading-to-an-older-version). Technical details follow.
 
-Your data is now at storage format 11. Formats 8, 9 and 10 add 3D avatar settings (MMD, then GLB and FBX) and connection account links, and format 11 stores personas as character cards. Older builds cannot read these safely. Format 11 keeps the original persona files as `.pre-v11` copies in `storage/tables/personas/`. If your data reached format 8 or newer, restore a full backup made before that upgrade to use an older build. The command below only converts older chat-file layouts. Do not change the format number by hand. See [Downgrading to an older version](UPGRADING.md#downgrading-to-an-older-version).
+Version 2.5.4 uses storage format 13. Formats 8, 9 and 10 added MMD avatars, connection account links and GLB/FBX avatars. Format 11 stored personas as character cards. Format 12 moved those cards into the character table. Format 13 moved Chat Summary entries out of chat metadata. To return to 2.5.3, restore a full backup made before the upgrade. Format 12 keeps the old persona files, including any earlier `.pre-v11` copies, in `storage/tables/personas.pre-v12/`. If your data reached format 8 or newer, restore a backup from before that upgrade to go back to a build that predates it. The command below only converts older chat-file layouts. Do not change the format number by hand. See [Downgrading to an older version](UPGRADING.md#downgrading-to-an-older-version).
 
 For data below format 8, convert the chat-file layout:
 
@@ -213,7 +215,7 @@ pnpm --config.trustPolicy=off --config.confirmModulesPurge=false install --froze
 
 The **Built-in model** runs on your computer with no API key. Some error messages call it the sidecar. For setup, see [Built-in model setup](connections/local-model.md).
 
-- **Sidecar runtime install is disabled.** On your own computer, set `SIDECAR_RUNTIME_INSTALL_ENABLED=true` in `.env`. From another device, save your admin secret in **Settings → Advanced → Admin Access** first.
+- **Sidecar runtime install is disabled.** On your own computer, set `SIDECAR_RUNTIME_INSTALL_ENABLED=true` in `.env`. From another device, save your admin secret in **Settings → Advanced → Server & Updates → Admin Access** first.
 - **Model download or setup fails from another device** (a network address or Docker). It may need the admin secret too. On your own computer it does not.
 - **Size or SHA-256 mismatch** from a bundled llama.cpp, MLX or uv file. Marinara rejected the file before using it. Update or reinstall Marinara and retry. Do not unpack, edit or bypass the file.
 
@@ -226,7 +228,7 @@ The **Built-in model** runs on your computer with no API key. Some error message
 1. Open **Chat Settings → Memory Recall** and confirm **Enable Memory Recall** is on.
 2. Open **Access memories for this chat**. In **Memories for This Chat**, look at each chunk's status.
 3. **Waiting for vector** means the memory is still being processed. Wait, then chat again.
-4. **Embedding unavailable** means no embedding source works. Set up an embedding account, or let the built-in model load. To use one source for every chat, pick it on the **Embeddings** job in the **Jobs** box in **Connections**.
+4. **Embedding unavailable** means no embedding source works. Set up an embedding account, or let the built-in model load. To use one source for every chat, pick it on the **Embeddings** job on the **Jobs** page in **Connections**.
 
 A memory needs at least 5 new messages before it is created. Recall shows only memories that closely match your new message, so it can return nothing even when memories exist.
 
@@ -293,7 +295,7 @@ Storyboards turn finished narration into keyframe images and optional clips. See
 - Roleplay: add the **Storyboard** agent to the chat. Choose **Still images** or **Animations**, set **Messages per episode** and pick the image account. **Manual only** runs from **Create storyboard** in the **Gallery** section of **Chat Settings**.
 - If a custom prompt works better with all characters combined, turn off **Use NovelAI Character Prompts**.
 - Slow services can time out. Raise `IMAGE_GEN_TIMEOUT_MS` or `VIDEO_GEN_TIMEOUT_MS` in `.env`, then restart Marinara.
-- `Outbound response exceeded 31457280 bytes`: an image response over 30 MiB fails by default. ComfyUI files that embed the workflow and reference images can reach this size. Raise `IMAGE_GEN_MAX_RESPONSE_BYTES` in `.env` and restart, or turn off metadata in ComfyUI.
+- If you see `Outbound response exceeded 31457280 bytes`, the image service response exceeded the default 30 MiB limit for responses Marinara reads into memory. ComfyUI can reach this limit when it embeds the workflow or reference images in the file. Turn off metadata in ComfyUI, or raise `IMAGE_GEN_MAX_RESPONSE_BYTES` in `.env` and restart Marinara. See [Timeouts and image response limits](CONFIGURATION.md#timeouts) for the separate limits on 4K images streamed from the native Gemini API.
 
 ### Game Mode world generation shows a JSON error
 
@@ -305,8 +307,8 @@ If the model returns broken JSON (structured text), Marinara opens the **Repair 
 
 ## Voice, calls and TTS
 
-- **Characters do not speak in a call.** The **Voice** job has no model. Open **Connections**, click the **Voice** row in the **Jobs** box, and pick a voice model. Then click its gear and pick a voice. A character with no voice shows as text only.
-- **Speech stops with "No audio after N s".** Your voice server is slower than Marinara waits, which is common for a local server on a laptop. `N` is your current timeout. Raise **Request timeout (seconds)** under **More** in **Voice settings** (the gear on the **Voice** row in the **Jobs** box), or in the **Edit model** window of the audio model the message names. See [Request timeout](media/tts-setup.md#request-timeout).
+- **Characters do not speak in a call.** The **Voice** job has no model. Open **Connections**, click **All jobs**, click **Voice**, and pick a voice model. Then click its gear and pick a voice. A character with no voice shows as text only.
+- **Speech stops with "No audio after N s".** Your voice server is slower than Marinara waits, which is common for a local server on a laptop. `N` is your current timeout. Raise **Request timeout (seconds)** under **More** in **Voice settings** (the gear beside **Voice** on the **Jobs** page), or in the **Edit model** window of the audio model the message names. See [Request timeout](media/tts-setup.md#request-timeout).
 - **The microphone does not work.** Install **Calls** from **Agents → Agent Organizer**. Then open **Connections**, find **Local speech model** in the **On this device** card, choose a Whisper model and click **Download Whisper**. Firefox needs this because it has no browser speech recognition. Uninstalling Calls deletes its Whisper models. You can also use your own server: see [Use your own speech-to-text server](conversation/calls.md#use-your-own-speech-to-text-server).
 - **Local Whisper is disabled in Lite mode.** The lite image cannot run the local speech model. Use a full install.
 
@@ -341,9 +343,18 @@ After a crash or a moved Docker volume, startup can report **The storage writer 
 
 Marinara clears a lease left by a crashed process on its own on Linux, Android, containers and Windows when the data folder is on a local drive. The manual step is the fallback for network or shared storage, removable drives, and (on Windows) a computer renamed after the crash.
 
+### Cannot access a network or external folder
+
+Marinara keeps your data only in its data folder, and a SillyTavern folder import reads only from folders the server allows. A network share or another drive works when you set it up in one of these ways:
+
+- **Your data lives on a network share.** Point `DATA_DIR` in `.env` at a folder on the share, then restart Marinara. See [Storage](CONFIGURATION.md#storage). Move the whole data folder: if you link one folder inside it, such as `avatars` or `backgrounds`, to another drive, its images don't load and Marinara answers **Not found** for them.
+- **You import a SillyTavern folder from a share.** A typed path must be inside the home folder of the user that runs the server, or you see **Marinara can only read folders inside your home folder**. On the server's own computer, click **Browse** and pick the folder instead. Or add the folder to `IMPORT_ALLOWED_ROOTS` in `.env`, separated by commas, and restart Marinara. Once that setting is set, only its folders are allowed, even for a picked folder, so add your home folder too if you still import from it.
+- **The in-app folder browser opens your home folder.** It lists only folders inside the home folder, whatever `IMPORT_ALLOWED_ROOTS` says. A link in the home folder that leads outside it counts as outside. For a share outside it, add the share's folder to `IMPORT_ALLOWED_ROOTS` and restart Marinara, then type its path in **SillyTavern folder path**.
+- **The share is disconnected.** Reconnect it before you start Marinara, then retry.
+
 ### Backup or Export returns 403
 
-Same-computer sessions can back up without an admin secret. Requests from another device, a network address, Docker, or a proxy or tunnel on the same computer need one. Make it in **Settings → Advanced → Admin Access** on the server's own computer, or set `ADMIN_SECRET` on the server, then save the same value in **Admin Access** on the other device. To make loopback require it too, set `MARINARA_REQUIRE_ADMIN_SECRET_ON_LOOPBACK=true`. If `REQUIRE_AUTH_FOR_LOOPBACK_PROXY=false`, forwarded visitors get the local bypass. Keep it on for a public proxy or tunnel.
+Same-computer sessions can back up without an admin secret. Requests from another device, a network address, Docker, or a proxy or tunnel on the same computer need one. Make it in **Settings → Advanced → Server & Updates → Admin Access** on the server's own computer, or set `ADMIN_SECRET` on the server, then save the same value in **Admin Access** on the other device. To make loopback require it too, set `MARINARA_REQUIRE_ADMIN_SECRET_ON_LOOPBACK=true`. If `REQUIRE_AUTH_FOR_LOOPBACK_PROXY=false`, forwarded visitors get the local bypass. Keep it on for a public proxy or tunnel.
 
 ### Import says the file is not a readable ZIP archive
 
@@ -490,15 +501,20 @@ After you disable a full page extension, reload Marinara if a toolbar item, over
 
 ## Multiplayer connection or turn problems
 
-| Symptom                             | Fix                                                                                                                                                                                                                                         |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Controls unavailable                | Put `MULTIPLAYER_ENABLED=true` in the correct Marinara's `.env`, restart it, then turn on the setting separately. The Android native wrapper cannot join.                                                                                   |
-| Host unavailable                    | Use a separate reachable HTTPS room port, a valid certificate chain and hostname, and the matching invitation fingerprint. Do not turn off TLS checks, add `null` to trusted origins, expose the normal API or open a host-supplied client. |
-| Awaiting approval                   | The host must approve you in Players. You see no transcript before approval. Ask for a new invitation if it expired.                                                                                                                        |
-| Disconnected                        | Keep your own Marinara running. It reconnects to the same host while the session lives, and unsent drafts stay. After a restart, join again. To keep the same persona name, ask the host to remove your old seat first.                     |
-| Game waiting                        | Open Players. Disconnected players are not passed automatically. The host can **Pass**, **Kick** or **Pause**.                                                                                                                              |
-| Interrupted generation              | Do not resubmit the round. The host should check the saved narration and state, then resume or stop the room. Multiplayer never replays an unclear request or applies its world effects twice.                                              |
-| Restricted command or missing media | Rooms carry text only. See the [compatibility matrix](development/multiplayer.md#command-and-feature-compatibility). Do not install a peer-provided file or extension.                                                                      |
+| Symptom                             | Fix                                                                                                                                                                                                                                                                 |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Controls unavailable                | Set `MULTIPLAYER_ENABLED=true` in each player's `.env`, restart Marinara and select **Enable multiplayer**. The native Android app cannot join as a guest.                                                                                                          |
+| Cannot start hosting                | Check both certificate paths in the host's `.env`. Use a free room port, such as `7861`. See [Prepare the host's HTTPS address](CONFIGURATION.md#prepare-the-hosts-https-address).                                                                                  |
+| Invitation fails                    | Check that the guest's Engine can reach the room port and trusts the certificate for that exact hostname. On Tailscale, connect both Engines to the same network and use the full `.ts.net` name. Keep certificate checks on and the regular Marinara port private. |
+| Certificate changed                 | Ask for a new code. Compare **Host fingerprint** with the host before entering a password.                                                                                                                                                                          |
+| Awaiting approval                   | Ask the host to open **Players** and select **Approve**. You see the transcript only after approval.                                                                                                                                                                |
+| Disconnected                        | Keep your own Marinara running while it reconnects. After a restart, join again. To reuse your persona name, ask the host to remove your old seat first.                                                                                                            |
+| Game waiting                        | Check **Players**. If someone is offline, the host can choose **Record pass**, **Remove player** or **Pause session**.                                                                                                                                              |
+| Game Master unavailable             | Check the host's AI connection and generation limit. If setup failed, select **Start game** again. If you see **Try the round again**, use it to keep everyone's actions.                                                                                           |
+| Interrupted round                   | Check the saved narration and game state first. If the GM replied but character changes failed to save, **Try the round again** finishes saving them. **Resume session** saves pending changes and moves on.                                                                                                                  |
+| Restricted command or missing media | Ask the host to allow guests to [share a scene](CONFIGURATION.md#share-a-scene). Check [multiplayer compatibility](development/multiplayer.md#command-and-feature-compatibility) for commands. Never install a file or extension from a peer.                                                                                                |
+
+If your sheet changed while you were editing, copy the changes you want to keep. Choose **Discard edits** to load the latest sheet, then reapply your changes. If **Character** is missing, check that both players have updated Marinara and the host has started the game.
 
 When you report a connection error, include the mode, platform, visible error and whether approval worked. Do not post invitations, room passwords, session tokens, private transcripts or API keys.
 
@@ -508,7 +524,7 @@ Use an HTTPS address, sign in, and reload after updating Marinara. The app reque
 
 ## Get more help
 
-1. Open **Settings → Advanced → Message Tools** and turn on **Debug mode**. It logs the prompt and response to the server console.
+1. Open **Settings → Advanced → Debug & Support** and turn on **Debug mode**. It logs the prompt and response to the server console.
 2. Note your operating system, Node.js version and the full error text from the console.
 3. Remove API keys, access tokens, admin secrets and private chat content before you share anything.
 

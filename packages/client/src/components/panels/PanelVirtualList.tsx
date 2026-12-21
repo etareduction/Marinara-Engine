@@ -1,8 +1,11 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { defaultRangeExtractor, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import {
   findScrollParent,
+  layoutOffset,
+  layoutScale,
   loadMeasurementSnapshot,
+  observeCurrentOffset,
   saveMeasurementSnapshot,
   shouldFetchNextPage,
   withPinnedIndex,
@@ -24,6 +27,13 @@ interface PanelVirtualListProps {
   pinnedIndex?: number;
   /** Scrolls this row into view when the value changes (keyboard highlight on rows that may be unmounted). */
   scrollToIndex?: number;
+  /**
+   * "start" puts that row at the top, for an opened target (a library card, a lorebook entry): "auto" aligns a row
+   * below the view by its end, which hides the top of a row taller than the view.
+   */
+  scrollAlign?: "auto" | "start";
+  /** A sticky header in the list's scroller (a page header on phones): a row scrolled to the top lands below it. */
+  stickyHeaderRef?: RefObject<HTMLElement | null>;
   /** Paged lists: asks for the next page when the last rendered row is near the end. */
   paging?: {
     hasNextPage: boolean;
@@ -41,6 +51,9 @@ interface PanelVirtualListProps {
   asList?: boolean;
 }
 
+/** False inside a `display: none` ancestor. */
+const isRendered = (el: Element) => el.getClientRects().length > 0;
+
 /**
  * One windowed list for the side panels. It scrolls inside the nearest scrollable ancestor (the panel's own
  * container), so several lists can share one container: each measures its own offset (`scrollMargin`) from the
@@ -56,6 +69,8 @@ export function PanelVirtualList({
   gap = 0,
   pinnedIndex,
   scrollToIndex,
+  scrollAlign = "auto",
+  stickyHeaderRef,
   paging,
   className,
   columns,
@@ -64,6 +79,7 @@ export function PanelVirtualList({
   const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
   const [scroller, setScroller] = useState<HTMLElement | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
+  const [scrollPaddingStart, setScrollPaddingStart] = useState(0);
   const [width, setWidth] = useState(0);
   // The row holding focus stays mounted, so keyboard focus is not lost when it scrolls away.
   const [focusedKey, setFocusedKey] = useState<Key>();
@@ -83,13 +99,30 @@ export function PanelVirtualList({
   const virtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => scroller,
+    observeElementOffset: observeCurrentOffset,
     getItemKey: rowKey,
     estimateSize: () => estimateSize,
-    // The default rounds to whole pixels, which drifts rows that have fractional heights.
-    measureElement: (el) => el.getBoundingClientRect().height,
+    // The default rounds to whole pixels, which drifts rows that have fractional heights. The layout height, not the
+    // drawn one: a floating panel window morphs and grows in with a transform (#10047), and a row measured mid-way was
+    // cached at that scale (rows overlapped, since a transform never fires the resize observer). The observer's border
+    // box ignores transforms; on the first measure, a drawn height off the layout one means a transform is on.
+    // A hidden list (an editor section that is not open) measures 0: keep the last known height instead, or
+    // showing it again would "correct" the scroll by every row's height.
+    measureElement: (el, entry, instance) => {
+      if (!isRendered(el)) {
+        const index = instance.indexFromElement(el);
+        return instance.itemSizeCache.get(instance.options.getItemKey(index)) ?? instance.options.estimateSize(index);
+      }
+      const observed = entry?.borderBoxSize?.[0]?.blockSize;
+      if (observed !== undefined) return observed;
+      const drawn = el.getBoundingClientRect().height;
+      const laidOut = (el as HTMLElement).offsetHeight;
+      return Math.abs(drawn - laidOut) > 1 ? laidOut : drawn;
+    },
     gap,
     overscan: 6,
     scrollMargin,
+    scrollPaddingStart,
     initialMeasurementsCache: loadMeasurementSnapshot(listKey),
     rangeExtractor: (range) =>
       withPinnedIndex(withPinnedIndex(defaultRangeExtractor(range), toRow(pinnedIndex)), focusedRow),
@@ -105,11 +138,27 @@ export function PanelVirtualList({
     if (!container) return;
     setScroller(container);
     const measure = () => {
+      if (!isRendered(listEl)) return;
       // A breakpoint can move the scrolling to another ancestor (a page that scrolls on phones, a pane on desktop).
       const current = findScrollParent(listEl) ?? container;
       setScroller(current);
       setWidth(listEl.clientWidth);
-      setScrollMargin(listEl.getBoundingClientRect().top - current.getBoundingClientRect().top + current.scrollTop);
+      // In layout pixels (layoutScale): a transform never fires the observer, so a value measured mid-morph would stay.
+      const computed = parseFloat(getComputedStyle(current).height);
+      const scale = layoutScale(
+        current.getBoundingClientRect().height,
+        Number.isFinite(computed) && computed > 0 ? computed : current.offsetHeight,
+      );
+      setScrollMargin(
+        layoutOffset(
+          listEl.getBoundingClientRect().top - current.getBoundingClientRect().top,
+          scale,
+          current.scrollTop,
+        ),
+      );
+      // A header outside the scroller (a pane that scrolls on its own) covers nothing.
+      const header = stickyHeaderRef?.current;
+      setScrollPaddingStart(header && current.contains(header) ? header.getBoundingClientRect().height / scale : 0);
     };
     const resize = new ResizeObserver(measure);
     // Anything above the list that changes size moves it: watch every ancestor up to the container and all of their
@@ -130,7 +179,7 @@ export function PanelVirtualList({
       resize.disconnect();
       mutation.disconnect();
     };
-  }, [listEl]);
+  }, [listEl, stickyHeaderRef]);
 
   // Only a new target item scrolls: rows streaming in (count) or the same item moving (a chat that
   // re-sorts to the top) must not pull the list back.
@@ -142,7 +191,7 @@ export function PanelVirtualList({
     if (scrollToKey === undefined) scrolledKeyRef.current = undefined;
     if (scrollToKey === undefined || !scroller || scrolledKeyRef.current === scrollToKey) return;
     scrolledKeyRef.current = scrollToKey;
-    virtualizer.scrollToIndex(toRow(scrollToIndex)!, { align: "auto" });
+    virtualizer.scrollToIndex(toRow(scrollToIndex)!, { align: scrollAlign });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scrollToKey, scroller, virtualizer]);
 

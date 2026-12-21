@@ -48,6 +48,7 @@ import {
   usePersonaLibrarySource,
   type LibraryCard,
 } from "./card-library-sources";
+import { Button } from "../ui/Button";
 
 const libraryToolbarButtonClass =
   "mari-chrome-control mari-chrome-control--primary h-10 min-h-10 min-w-0 px-3 text-[0.75rem]";
@@ -348,6 +349,7 @@ export function CharacterLibraryView() {
   const { cards, isLoading, hasNextPage, isFetchingNextPage } = source;
   const libraryRootScrollRef = useRef<HTMLDivElement | null>(null);
   const libraryListScrollRef = useRef<HTMLElement | null>(null);
+  const libraryHeaderRef = useRef<HTMLDivElement | null>(null);
   const pendingLibraryScrollTopRef = useRef(0);
   const libraryScrollFrameRef = useRef<number | null>(null);
 
@@ -453,14 +455,14 @@ export function CharacterLibraryView() {
         const target = libraryRootScrollRef.current?.querySelector<HTMLElement>(
           `[data-card-library-card="${CSS.escape(initialTargetId)}"]`,
         );
+        // The card list scrolls to it (scrollToIndex) below the sticky header; scrollIntoView would put it under the
+        // header on phones.
         if (target) {
-          target.scrollIntoView({ block: "start", behavior: "instant" });
           initialScrollHandled.current = initialTargetId;
           rememberLibraryScroll();
           return;
         }
-        // An unmounted card: the card list scrolls to it (scrollToIndex).
-        // Not marked handled: scrollToIndex reveals it, and the stored offset stays out of the way.
+        // An unmounted card is not marked handled: scrollToIndex reveals it, and the stored offset stays out of the way.
         if (sortedCards.some((card) => card.id === initialTargetId)) return;
       }
       const scrollTop = useUIStore.getState()[config.store.scrollTop] as number;
@@ -573,7 +575,10 @@ export function CharacterLibraryView() {
       onScroll={handleLibraryScroll}
       className="mari-chrome-token-scope flex h-full min-h-0 flex-col overflow-y-auto overflow-x-hidden bg-[radial-gradient(circle_at_top_left,_color-mix(in_srgb,var(--marinara-chat-chrome-accent)_14%,transparent),_transparent_30%),radial-gradient(circle_at_top_right,_color-mix(in_srgb,var(--marinara-chat-chrome-text)_10%,transparent),_transparent_26%),var(--background)] text-[var(--marinara-chat-chrome-panel-text)] lg:overflow-hidden"
     >
-      <div className="sticky top-0 z-10 border-b border-[var(--marinara-chat-chrome-panel-divider)] bg-[var(--card)]/85 backdrop-blur-xl">
+      <div
+        ref={libraryHeaderRef}
+        className="sticky top-0 z-10 border-b border-[var(--marinara-chat-chrome-panel-divider)] bg-[var(--card)]/85 backdrop-blur-xl"
+      >
         <div className="relative flex flex-col gap-2 px-3 py-2 md:px-6 md:py-3 lg:flex-row lg:items-start lg:justify-between">
           <div className={cn("flex min-w-0 items-center gap-3", showsClose && "max-lg:pr-12")}>
             <SurfaceBackButton
@@ -704,6 +709,8 @@ export function CharacterLibraryView() {
               gap={12}
               columns={libraryColumns}
               scrollToIndex={initialTargetIndex}
+              scrollAlign="start"
+              stickyHeaderRef={libraryHeaderRef}
               renderRow={(index) => {
                 const card = sortedCards[index]!;
                 const isSelected = selectedId === card.id;
@@ -729,11 +736,11 @@ export function CharacterLibraryView() {
           {!isLoading && hasNextPage && <div ref={loadMoreSentinelRef} aria-hidden className="h-px" />}
           {!isLoading && hasNextPage && (
             <div className="sticky bottom-0 z-20 -mx-4 mt-4 flex justify-center border-t border-[var(--marinara-chat-chrome-panel-divider)] bg-[var(--background)]/92 px-4 py-3 backdrop-blur-md md:-mx-6 md:px-6">
-              <button
-                type="button"
+              <Button
                 onClick={source.fetchNextPage}
                 disabled={isFetchingNextPage}
-                className="mari-chrome-control mari-chrome-control--primary px-5 py-2 text-sm"
+                variant="primary"
+                className="px-5 py-2 text-sm"
               >
                 {isFetchingNextPage
                   ? localizeUi("ui.characters.characterlibraryview.loading")
@@ -743,7 +750,7 @@ export function CharacterLibraryView() {
                         value1: cards.length,
                         value2: source.total,
                       })}
-              </button>
+              </Button>
             </div>
           )}
         </section>

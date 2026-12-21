@@ -3,14 +3,16 @@ import { useTranslation as useUiTranslation } from "react-i18next";
 import { HelpTooltip } from "../../../components/ui/HelpTooltip";
 import { ConnectionSelect } from "../../../components/connections/ConnectionSelect";
 import { SettingsSwitch } from "../../../components/panels/settings/SettingControls";
+import { AgentSettingsSegmentedControl } from "../../../components/chat/AgentSettingsControls";
 import { useFeatureModels, useSetFeatureModels } from "../../../hooks/use-connection-accounts";
-import { QUICK_REPLIES_SETTINGS_CONTROL_ID, useUIStore } from "../../../stores/ui.store";
+import { QUICK_REPLIES_SETTINGS_CONTROL_ID, useUIStore, type ImpersonateResult } from "../../../stores/ui.store";
 import { Select } from "../../../components/ui/Select";
 import { ChatSettingsSection } from "../ChatSettingsSection";
 import { ImpersonatePromptTemplateField } from "./ImpersonatePromptTemplateField";
+import { describedSelectOptions } from "../../../lib/select-options";
 
 interface ImpersonateSectionProps {
-  presets: Array<{ id: string; name: string }>;
+  presets: Array<{ id: string; name: string; description?: string }>;
 }
 
 export function ImpersonateSection({ presets }: ImpersonateSectionProps) {
@@ -29,6 +31,8 @@ export function ImpersonateSection({ presets }: ImpersonateSectionProps) {
   const setBlockAgents = useUIStore((state) => state.setImpersonateBlockAgents);
   const publicFaces = useUIStore((state) => state.impersonatePublicFaces);
   const setPublicFaces = useUIStore((state) => state.setImpersonatePublicFaces);
+  const impersonateResult = useUIStore((state) => state.impersonateResult);
+  const setImpersonateResult = useUIStore((state) => state.setImpersonateResult);
   const openRightPanel = useUIStore((state) => state.openRightPanel);
   const setSettingsTargetControlId = useUIStore((state) => state.setSettingsTargetControlId);
 
@@ -46,7 +50,31 @@ export function ImpersonateSection({ presets }: ImpersonateSectionProps) {
       contentClassName="pt-1.5"
     >
       <div className="space-y-2.5">
-        <ImpersonatePromptTemplateField />
+        <div id="impersonate-result" className="space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[0.6875rem] font-semibold">
+              {localizeUi("ui.chatSettings.impersonatesection.resultGoesTo")}
+            </span>
+            <HelpTooltip text={localizeUi("ui.chatSettings.impersonatesection.resultGoesToHelp")} />
+          </div>
+          <AgentSettingsSegmentedControl<ImpersonateResult>
+            value={impersonateResult}
+            options={[
+              { id: "post", label: localizeUi("ui.chatSettings.impersonatesection.resultPost") },
+              { id: "draft", label: localizeUi("ui.chatSettings.impersonatesection.resultDraft") },
+            ]}
+            onChange={setImpersonateResult}
+          />
+          <p className="text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+            {impersonateResult === "draft"
+              ? localizeUi("ui.chatSettings.impersonatesection.resultDraftDescription")
+              : localizeUi("ui.chatSettings.impersonatesection.resultPostDescription")}
+          </p>
+        </div>
+
+        <div className="border-t border-[var(--border)]/60 pt-2.5">
+          <ImpersonatePromptTemplateField />
+        </div>
 
         <div className="border-t border-[var(--border)]/60 pt-2.5">
           <div className="grid gap-3 pb-2.5 @lg:grid-cols-2">
@@ -64,7 +92,7 @@ export function ImpersonateSection({ presets }: ImpersonateSectionProps) {
                 value={presetId ?? ""}
                 options={[
                   { value: "", label: localizeUi("ui.chatSettings.impersonatesection.useChatDefault") },
-                  ...presets.map((preset) => ({ value: preset.id, label: preset.name })),
+                  ...describedSelectOptions(presets),
                 ]}
                 onChange={(value) => setPresetId(value || null)}
                 className="w-full rounded-lg bg-[var(--secondary)]/70 px-2.5 py-1.5 text-xs outline-none ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--secondary)] focus:ring-2 focus:ring-[var(--ring)]"

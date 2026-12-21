@@ -1,10 +1,14 @@
 import {
+  sceneShelter,
+  type BackgroundTimeOfDay,
+  type BackgroundWeatherVersionKey,
   findImageStyleProfile,
   removeCopiedPromptGuidance,
   resolveGameSetupArtStylePrompt,
   type GameState,
   type ImageStyleProfileSettings,
 } from "@marinara-engine/shared";
+import { normalizePictureCheckMode, resolvePictureDecisionBackend } from "../decision/picture-decisions.js";
 import type { DB } from "../../db/connection.js";
 import { debugJson, logger } from "../../lib/logger.js";
 import type { ResolvedAgent } from "../agents/agent-pipeline.js";
@@ -17,8 +21,12 @@ import {
 import {
   buildBackgroundProviderPrompt,
   generateChatBackground,
+  generateChatBackgroundWeatherVersion,
+  generateChatBackgroundWindowMask,
+  chatBackgroundWindowMaskKnown,
   type ChatBackgroundGenRequest,
 } from "../game/game-asset-generation.js";
+import { imageConnectionTakesReferencePicture } from "../image/image-generation.js";
 import {
   buildIllustratorCharacterPromptInstruction,
   resolveNovelAiCharacterPromptLimit,
@@ -31,7 +39,7 @@ import { createConnectionsStorage } from "../storage/connections.storage.js";
 import { createPromptOverridesStorage } from "../storage/prompt-overrides.storage.js";
 import { appendImagePromptInstructions } from "./image-prompt-instructions.js";
 import { resolveImageConnectionFallback } from "./media-connection-fallback.js";
-import { isRecord } from "../../utils/large-json.js";
+import { isRecord, trimmedStringOrEmpty } from "../../utils/large-json.js";
 
 const ROLEPLAY_BACKGROUND_MODES = new Set(["roleplay"]);
 const BACKGROUND_PLAN_MAX_TOKENS = 1_200;
@@ -78,10 +86,6 @@ type IllustratorSceneBackgroundArgs = {
   debugLog?: (message: string, ...args: unknown[]) => void;
 };
 
-function readTrimmedString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
 function parseRecord(value: unknown): Record<string, unknown> {
   if (isRecord(value)) return value;
   if (typeof value !== "string") return {};
@@ -101,7 +105,7 @@ function parseRecord(value: unknown): Record<string, unknown> {
 }
 
 function normalizeBackgroundTag(value: unknown): string {
-  return readTrimmedString(value)
+  return trimmedStringOrEmpty(value)
     .toLowerCase()
     .replace(/[^a-z0-9 _-]/gu, "")
     .replace(/\s+/gu, " ")
@@ -130,7 +134,7 @@ export function illustratorRequestedBackground(value: unknown): boolean {
 }
 
 export function illustratorTrackerLocationChanged(previousLocation: unknown, currentLocation: unknown): boolean {
-  const normalize = (value: unknown) => readTrimmedString(value).replace(/\s+/gu, " ").toLowerCase();
+  const normalize = (value: unknown) => trimmedStringOrEmpty(value).replace(/\s+/gu, " ").toLowerCase();
   const previous = normalize(previousLocation);
   const current = normalize(currentLocation);
   return current.length > 0 && current !== previous;
@@ -138,14 +142,14 @@ export function illustratorTrackerLocationChanged(previousLocation: unknown, cur
 
 export function parseIllustratorBackgroundPlan(value: unknown): IllustratorBackgroundPlan | null {
   const record = parseRecord(value);
-  const locationName = readTrimmedString(record.locationName ?? record.location ?? record.name).slice(0, 120);
-  const prompt = readTrimmedString(record.prompt ?? record.description);
+  const locationName = trimmedStringOrEmpty(record.locationName ?? record.location ?? record.name).slice(0, 120);
+  const prompt = trimmedStringOrEmpty(record.prompt ?? record.description);
   if (!locationName || !prompt) return null;
   return {
     locationName,
     prompt,
     tags: normalizeBackgroundTags(record.tags),
-    reason: readTrimmedString(record.reason).slice(0, 300),
+    reason: trimmedStringOrEmpty(record.reason).slice(0, 300),
   };
 }
 
@@ -170,7 +174,7 @@ export function buildIllustratorBackgroundPlanUserPrompt(args: {
   recentMessages: Array<{ role: string; content: string; gameState?: GameState | null }>;
 }): string {
   const trackedLocations = args.recentMessages
-    .map((message) => readTrimmedString(message.gameState?.location))
+    .map((message) => trimmedStringOrEmpty(message.gameState?.location))
     .filter(Boolean);
   const previousTrackedLocations = trackedLocations
     .filter((location, index) => trackedLocations.lastIndexOf(location) === index)
@@ -285,9 +289,9 @@ export function resolveIllustratorImageConnectionId(
   agentImageConnectionId: unknown,
 ): string {
   return (
-    readTrimmedString(
+    trimmedStringOrEmpty(
       chatMode === "game" ? chatMetadata.gameImageConnectionId : chatMetadata.illustratorImageConnectionId,
-    ) || readTrimmedString(agentImageConnectionId)
+    ) || trimmedStringOrEmpty(agentImageConnectionId)
   );
 }
 
@@ -299,9 +303,9 @@ export function resolveIllustratorStyleProfile(
   styleProfiles: ImageStyleProfileSettings,
 ): { styleProfileId: string | null; styleInstruction: string } {
   const styleProfileId =
-    readTrimmedString(setupConfig.imageStyleProfileId) ||
-    readTrimmedString(chatMetadata.imageStyleProfileId) ||
-    readTrimmedString(connectionStyleProfileId) ||
+    trimmedStringOrEmpty(setupConfig.imageStyleProfileId) ||
+    trimmedStringOrEmpty(chatMetadata.imageStyleProfileId) ||
+    trimmedStringOrEmpty(connectionStyleProfileId) ||
     styleProfiles.defaultProfileId ||
     null;
   return {
@@ -361,6 +365,36 @@ export async function resolveIllustratorCharacterPromptInstruction(args: {
   return { instruction: buildIllustratorCharacterPromptInstruction(limit), limit };
 }
 
+/** Attach card appearance for the Illustrator's prompt writer: the chat's own switch, else the agent's default. */
+export function illustratorAttachesCardAppearance(
+  chatMetadata: Record<string, unknown>,
+  agentSettings: Record<string, unknown>,
+): boolean {
+  return typeof chatMetadata.illustratorIncludeCharacterAppearance === "boolean"
+    ? chatMetadata.illustratorIncludeCharacterAppearance
+    : agentSettings.includeCharacterAppearance === true;
+}
+
+/**
+ * The agent-context memory entries that hand both Illustrator prompt writers their NovelAI caption
+ * rules and appearance reference. With captions, the instruction plus (when Attach card appearance
+ * is on) the appearance reference. Without captions the server appends the appearance itself, so
+ * the writer gets only the negative tags, which nobody else places (#10009).
+ */
+export function illustratorCaptionMemory(args: {
+  characterPromptInstruction: string;
+  attachCardAppearance: boolean;
+  hasNegativeTags: boolean;
+}): Record<string, unknown> {
+  if (!args.characterPromptInstruction) {
+    return args.attachCardAppearance && args.hasNegativeTags ? { _illustratorNegativeTagsReference: true } : {};
+  }
+  return {
+    _illustratorCharacterPromptInstruction: args.characterPromptInstruction,
+    ...(args.attachCardAppearance ? { _illustratorCaptionAppearanceReference: true } : {}),
+  };
+}
+
 async function resolveIllustratorImageConnection(
   connections: ConnectionsStorage,
   illustratorAgent: ResolvedAgent,
@@ -417,12 +451,12 @@ async function prepareIllustratorSceneBackground(
     sceneDescription: removeCopiedPromptGuidance(plan.prompt, [styleInstruction, imagePromptInstructions], {
       promptMode: findImageStyleProfile(imageSettings.styleProfiles, styleProfileId).promptMode,
     }),
-    genre: readTrimmedString(setupConfig.genre) || undefined,
-    setting: readTrimmedString(setupConfig.setting) || undefined,
+    genre: trimmedStringOrEmpty(setupConfig.genre) || undefined,
+    setting: trimmedStringOrEmpty(setupConfig.setting) || undefined,
     currentLocation: args.gameState?.location ?? null,
     currentWeather: args.gameState?.weather ?? null,
     currentTimeOfDay: args.gameState?.time ?? null,
-    worldOverview: readTrimmedString(args.chatMetadata.gameWorldOverview) || null,
+    worldOverview: trimmedStringOrEmpty(args.chatMetadata.gameWorldOverview) || null,
     artStyle: resolveGameSetupArtStylePrompt(setupConfig) || undefined,
     reason: plan.reason || args.decisionReason,
     tags: plan.tags,
@@ -492,4 +526,112 @@ export async function generateIllustratorSceneBackground(
     filename,
     url: `/api/backgrounds/file/${encodeURIComponent(filename)}`,
   };
+}
+
+/**
+ * The chat's picture check for a weather or time of day version: the version must show the weather
+ * (through a window when the place is indoors) and the time of day. Off without the setting or a
+ * decision model that reads pictures.
+ */
+async function weatherVersionPictureCheck(
+  args: IllustratorSceneBackgroundArgs,
+  version: BackgroundWeatherVersionKey | "",
+  time: BackgroundTimeOfDay | "",
+  shelter: ReturnType<typeof sceneShelter>,
+) {
+  const mode = normalizePictureCheckMode(args.chatMetadata.pictureCheck);
+  if (mode === "off") return undefined;
+  const backend = await resolvePictureDecisionBackend(args.db, args.signal);
+  if (!backend) return undefined;
+  const lines: Array<{ statement: string }> = [];
+  if (version) {
+    const weather = version.replace(/-/gu, " ");
+    lines.push({
+      statement:
+        shelter === "outdoors"
+          ? `The picture shows ${weather} weather.`
+          : `The picture shows ${weather} weather, outside or through a window.`,
+    });
+  }
+  if (time) lines.push({ statement: TIME_PICTURE_STATEMENTS[time] });
+  return lines.length ? { mode, backend, lines } : undefined;
+}
+
+const TIME_PICTURE_STATEMENTS: Record<BackgroundTimeOfDay, string> = {
+  dawn: "The picture shows the place at dawn.",
+  day: "The picture shows the place in daylight.",
+  sunset: "The picture shows the place at sunset.",
+  night: "The picture shows the place at night.",
+};
+
+/** Whether the chat makes weather versions of its background (Chat settings > Illustrator). */
+export function illustratorWeatherVersionsEnabled(chatMode: unknown, chatMetadata: Record<string, unknown>): boolean {
+  return (
+    ROLEPLAY_BACKGROUND_MODES.has(String(chatMode ?? "")) && chatMetadata.illustratorWeatherBackgroundsEnabled === true
+  );
+}
+
+/** Whether the chat makes time of day versions of its background (Chat settings > Illustrator). */
+export function illustratorTimeVersionsEnabled(chatMode: unknown, chatMetadata: Record<string, unknown>): boolean {
+  return (
+    ROLEPLAY_BACKGROUND_MODES.has(String(chatMode ?? "")) && chatMetadata.illustratorTimeBackgroundsEnabled === true
+  );
+}
+
+/**
+ * Make the weather and/or time of day version of a library background with the Illustrator's image
+ * connection. No prompt-writer call: the picture itself is the canvas, and its saved scene prompt
+ * (when Illustrator made it) says what the place is. Connections that can't take a picture are
+ * skipped (null), since a fresh picture from text alone would be a different room.
+ */
+export async function generateIllustratorBackgroundWeatherVersion(
+  args: IllustratorSceneBackgroundArgs & {
+    baseFilename: string;
+    version: BackgroundWeatherVersionKey | "";
+    time?: BackgroundTimeOfDay | "";
+    scenePrompt: string;
+  },
+): Promise<{ filename: string; url: string } | null> {
+  const time = args.time ?? "";
+  const shelter = sceneShelter(args.gameState?.location ?? null);
+  const plan: IllustratorBackgroundPlan = {
+    locationName: args.baseFilename,
+    prompt: args.scenePrompt || args.gameState?.location || "the same place",
+    tags: [],
+    reason: [args.version ? `Weather changed to ${args.version}` : "", time ? `Time of day changed to ${time}` : ""]
+      .filter(Boolean)
+      .join("; "),
+  };
+  const { imageConnection, request } = await prepareIllustratorSceneBackground(args, plan);
+  if (
+    !imageConnectionTakesReferencePicture({
+      source: imageConnection.imageGenerationSource || imageConnection.model || "",
+      baseUrl: imageConnection.baseUrl || "https://image.pollinations.ai",
+      serviceHint: imageConnection.imageService || imageConnection.imageGenerationSource || "",
+      model: imageConnection.model || "",
+      comfyWorkflow: imageConnection.comfyuiWorkflow || undefined,
+    })
+  ) {
+    logger.info(
+      "[background-weather] The Illustrator image connection can't start from a picture; no weather or time of day version made",
+    );
+    return null;
+  }
+  // The window stencil is made alongside the first indoor (or unsure) weather version, once per picture.
+  const needsStencil = !!args.version && shelter !== "outdoors" && !chatBackgroundWindowMaskKnown(args.baseFilename);
+  const [filename] = await Promise.all([
+    generateChatBackgroundWeatherVersion({
+      ...request,
+      baseFilename: args.baseFilename,
+      version: args.version,
+      time,
+      shelter,
+      scenePrompt: args.scenePrompt,
+      pictureCheck: await weatherVersionPictureCheck(args, args.version, time, shelter),
+    }),
+    needsStencil
+      ? generateChatBackgroundWindowMask({ ...request, baseFilename: args.baseFilename })
+      : Promise.resolve(null),
+  ]);
+  return filename ? { filename, url: `/api/backgrounds/file/${encodeURIComponent(filename)}` } : null;
 }

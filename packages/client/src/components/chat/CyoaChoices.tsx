@@ -1,13 +1,11 @@
-// ──────────────────────────────────────────────
-// CYOA Choices — interactive choice buttons after assistant messages
-// ──────────────────────────────────────────────
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Dices, Pencil, Sparkles, X } from "lucide-react";
+import { Check, Compass, Dices, Pencil, Sparkles, X } from "lucide-react";
 import { useUpdateMessageExtra } from "../../hooks/use-chats";
 import { useAgentStore } from "../../stores/agent.store";
 import { useGenerate } from "../../hooks/use-generate";
 import { useChatStore } from "../../stores/chat.store";
 import { useUIStore } from "../../stores/ui.store";
+import { impersonateResultsGoToDraft, startImpersonateDraft } from "../../stores/impersonate-draft.store";
 import { cn } from "../../lib/utils";
 import type { Message } from "@marinara-engine/shared";
 import { useTranslation as useUiTranslation } from "react-i18next";
@@ -17,6 +15,8 @@ import {
   resolveCyoaChoiceAction,
 } from "./cyoa-choice-submission";
 import { Spinner } from "../ui/Spinner";
+import { Modal } from "../ui/Modal";
+import { SHEET_BUTTON_PRIMARY, SHEET_BUTTON_QUIET } from "../ui/neutral-surface-styles";
 
 type CyoaChoice = {
   label: string;
@@ -28,6 +28,9 @@ const TRACKER_SAFE_MAX_WIDTH =
 
 interface Props {
   messages?: Message[];
+  /** The Guided re-roll draft, kept by the parent so it outlives this box remounting (Visual Novel History). */
+  guidance: string;
+  onGuidanceChange: (guidance: string) => void;
 }
 
 function normalizeChoices(choices: CyoaChoice[]) {
@@ -39,7 +42,7 @@ function normalizeChoices(choices: CyoaChoice[]) {
     .filter((choice) => choice.text.length > 0);
 }
 
-export function CyoaChoices({ messages }: Props) {
+export function CyoaChoices({ messages, guidance, onGuidanceChange }: Props) {
   const { t: localizeUi } = useUiTranslation();
   const choices = useAgentStore((s) => s.cyoaChoices);
   const choicesChatId = useAgentStore((s) => s.cyoaChoicesChatId);
@@ -58,6 +61,8 @@ export function CyoaChoices({ messages }: Props) {
   const [isEditing, setIsEditing] = useState(false);
   const [isRerolling, setIsRerolling] = useState(false);
   const [draftChoices, setDraftChoices] = useState<CyoaChoice[]>([]);
+  const [guidedOpen, setGuidedOpen] = useState(false);
+  const guidanceRef = useRef<HTMLTextAreaElement>(null);
   const hydratedChatIdRef = useRef<string | null>(null);
   const previousChatIdRef = useRef<string | null>(null);
 
@@ -101,6 +106,7 @@ export function CyoaChoices({ messages }: Props) {
 
     if (switchedChats) {
       hydratedChatIdRef.current = null;
+      setGuidedOpen(false);
     }
 
     setIsEditing(false);
@@ -186,6 +192,16 @@ export function CyoaChoices({ messages }: Props) {
         handleAddToMessage(text);
         return;
       }
+      // Impersonate as a message draft: the choice is the direction, the result goes into the message box, and
+      // nothing is posted, so the choices stay until the user sends.
+      if (action === "impersonate" && impersonateResultsGoToDraft()) {
+        const composer = document.querySelector<HTMLTextAreaElement>(
+          `textarea[data-chat-composer="true"][data-chat-id="${CSS.escape(activeChatId)}"]`,
+        );
+        const before = composer?.value ?? useChatStore.getState().inputDrafts.get(activeChatId) ?? "";
+        await startImpersonateDraft({ chatId: activeChatId, direction: text, before });
+        return;
+      }
       if (persistedChoiceState?.messageId) {
         await updateMessageExtra.mutateAsync({
           messageId: persistedChoiceState.messageId,
@@ -240,18 +256,28 @@ export function CyoaChoices({ messages }: Props) {
     ],
   );
 
-  const handleReroll = useCallback(async () => {
-    if (!activeChatId || isStreaming || isEditing || isRerolling) return;
-    setIsRerolling(true);
-    try {
-      // Re-runs ONLY the CYOA agent with fresh context (latest messages + last
-      // assistant's extras). The retry route persists the new choices to the
-      // message's extra and the SSE handler swaps them into the store.
-      await retryAgents(activeChatId, ["cyoa"]);
-    } finally {
-      setIsRerolling(false);
-    }
-  }, [activeChatId, isStreaming, isEditing, isRerolling, retryAgents]);
+  const handleReroll = useCallback(
+    async (cyoaGuidance?: string) => {
+      if (!activeChatId || isStreaming || isEditing || isRerolling) return;
+      setIsRerolling(true);
+      try {
+        // Re-runs ONLY the CYOA agent with fresh context (latest messages + last
+        // assistant's extras). The retry route persists the new choices to the
+        // message's extra and the SSE handler swaps them into the store.
+        await retryAgents(activeChatId, ["cyoa"], cyoaGuidance ? { cyoaGuidance } : undefined);
+      } finally {
+        setIsRerolling(false);
+      }
+    },
+    [activeChatId, isStreaming, isEditing, isRerolling, retryAgents],
+  );
+
+  const handleGuidedReroll = useCallback(() => {
+    const text = guidance.trim();
+    if (!text) return;
+    setGuidedOpen(false);
+    void handleReroll(text);
+  }, [guidance, handleReroll]);
 
   const handleStartEdit = useCallback(() => {
     setDraftChoices(choices.map((choice) => ({ ...choice })));
@@ -353,7 +379,57 @@ export function CyoaChoices({ messages }: Props) {
             {isRerolling ? localizeUi("ui.chat.cyoachoices.rolling") : localizeUi("ui.chat.cyoachoices.reRoll")}
           </span>
         </button>
+        <button
+          type="button"
+          onClick={() => setGuidedOpen(true)}
+          disabled={controlsBusy || isEditing}
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--muted)]/20 px-2 py-1 text-[0.5625rem] text-[var(--foreground)]/60 transition-all hover:border-[var(--border)] hover:bg-[var(--muted)]/40 hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:bg-black/35 dark:text-white/50 dark:hover:bg-white/10 dark:hover:text-white/80"
+          title={localizeUi("ui.chat.cyoachoices.guidedReRollTooltip")}
+        >
+          <Compass size="0.625rem" />
+          <span>{localizeUi("ui.chat.cyoachoices.guided")}</span>
+        </button>
       </div>
+      <Modal
+        open={guidedOpen}
+        onClose={() => setGuidedOpen(false)}
+        title={localizeUi("ui.chat.cyoachoices.guidedReRollTitle")}
+        width="max-w-md"
+        initialFocusRef={guidanceRef}
+        closeButtonClassName="max-sm:hidden"
+        chatFloatingPanel
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={handleGuidedReroll}
+              disabled={!guidance.trim() || controlsBusy || isEditing}
+              className={SHEET_BUTTON_PRIMARY}
+            >
+              <Dices size="0.875rem" />
+              {localizeUi("ui.chat.cyoachoices.reRoll")}
+            </button>
+            <button type="button" onClick={() => setGuidedOpen(false)} className={SHEET_BUTTON_QUIET}>
+              {localizeUi("chat.delete.dialog.cancel")}
+            </button>
+          </>
+        }
+      >
+        <label className="flex flex-col gap-1.5">
+          <span className="text-xs font-semibold text-[var(--foreground)]">
+            {localizeUi("ui.chat.cyoachoices.guidedReRollLabel")}
+          </span>
+          <textarea
+            ref={guidanceRef}
+            value={guidance}
+            onChange={(event) => onGuidanceChange(event.target.value)}
+            maxLength={2000}
+            rows={4}
+            placeholder={localizeUi("ui.chat.cyoachoices.guidedReRollPlaceholder")}
+            className="min-h-24 w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm leading-relaxed text-[var(--foreground)] outline-none max-sm:text-base placeholder:text-[var(--muted-foreground)]/50 focus:border-[var(--primary)]/45 focus:ring-1 focus:ring-[var(--primary)]/25"
+          />
+        </label>
+      </Modal>
       {isEditing ? (
         <div
           className="w-full space-y-2 rounded-2xl border border-[var(--border)] bg-[var(--card)]/90 p-3 backdrop-blur-md dark:border-white/10 dark:bg-black/45"

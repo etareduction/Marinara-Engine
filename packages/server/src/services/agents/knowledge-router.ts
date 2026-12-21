@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Knowledge Router Agent — Catalog-based entry selection
-// ──────────────────────────────────────────────
 // A lower-cost alternative to the knowledge-retrieval agent. Instead of
 // summarizing every lorebook entry, the router reads a short catalog
 // (entry id + name + summary) and returns the IDs of the entries it
@@ -12,7 +10,6 @@
 // entry's content (~60 tokens). This keeps the router useful out of
 // the box for casual users while letting power users tune precision
 // by writing tight descriptions.
-// ──────────────────────────────────────────────
 import {
   sliceTextToTokenBudget,
   type AgentContext,
@@ -28,6 +25,8 @@ import {
   type LorebookEmbeddingOptions,
   type SemanticLorebookMatch,
 } from "../lorebook/embeddings.js";
+import { buildCurrentGameStateJson, EVERY_TRACKER_CONTEXT_SECTION } from "./agent-tracker-context.js";
+import { escapeXmlAttribute } from "../prompt/xml-escaping.js";
 
 /** Approx ~4 chars per token for English text. Used for the content fallback budget. */
 const FALLBACK_TOKEN_BUDGET = 60;
@@ -114,16 +113,11 @@ export function buildCatalog(entries: LorebookEntry[]): CatalogItem[] {
 export function formatCatalogForPrompt(items: CatalogItem[]): string {
   return items
     .map((item) => {
-      const keyAttr = item.keys.length > 0 ? ` keys="${escapeXmlAttr(item.keys.join(", "))}"` : "";
+      const keyAttr = item.keys.length > 0 ? ` keys="${escapeXmlAttribute(item.keys.join(", "))}"` : "";
       const body = item.summary.length > 0 ? escapeXmlText(item.summary) : "(no description)";
-      return `<entry id="${escapeXmlAttr(item.id)}" name="${escapeXmlAttr(item.name)}"${keyAttr}>\n${body}\n</entry>`;
+      return `<entry id="${escapeXmlAttribute(item.id)}" name="${escapeXmlAttribute(item.name)}"${keyAttr}>\n${body}\n</entry>`;
     })
     .join("\n");
-}
-
-/** Escape characters that would break an XML attribute value (double-quote delimited). */
-function escapeXmlAttr(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**
@@ -208,7 +202,9 @@ export function buildKnowledgeRouterQuery(context: AgentContext): string {
     .map((message) => message.content.trim())
     .filter(Boolean);
   if (context.chatSummary?.trim()) parts.unshift(context.chatSummary.trim());
-  if (context.gameState) parts.push(JSON.stringify(context.gameState));
+  // Compacted like every agent copy (#9745): row ids, avatar paths and other internals only add noise to the search.
+  const trackerState = buildCurrentGameStateJson(context.gameState, EVERY_TRACKER_CONTEXT_SECTION);
+  if (trackerState) parts.push(trackerState);
   return parts.join("\n\n");
 }
 

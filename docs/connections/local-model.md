@@ -11,7 +11,7 @@ If the **Built-in model** card is missing, you have a "Lite" install, a slimmed-
 Before you start, make sure you have free disk space and memory (RAM) for the model. The sizes are in the table below.
 
 1. Click **Connections** in the top bar.
-2. Find the **Built-in model** card under the **Jobs** box. It says **Not downloaded**.
+2. Find the **Built-in model** card under the **Jobs** summary. It says **Not downloaded**.
 3. Click the card, or click its **Download** button. A window titled **Built-in model** opens.
 4. Under **Which model?**, pick a model. **Gemma 4 E2B — Q8 (Best Quality)** is tagged **Recommended**. If your computer has little memory, pick **Q4_K_M**. It needs about 3.4 GB of RAM instead of 5.4 GB.
 5. Click the **Download** button at the bottom. It shows the model size, for example **Download 5.0 GB**.
@@ -135,7 +135,7 @@ Some settings differ by system:
 
 Installing or reinstalling the runtime is a protected action. Windows one-click installs allow it for you. On macOS, Linux, and Docker, do one of these, then try again:
 
-- Enter the admin secret in **Settings → Advanced → Admin Access**. The admin secret is a second password for risky actions. You make it in **Admin Access** on the server's own computer, or set it as `ADMIN_SECRET` in the server's `.env` file. See [Admin Access](../REMOTE_ACCESS.md#admin-access-and-privileged-actions).
+- Enter the admin secret in **Settings → Advanced → Server & Updates → Admin Access**. The admin secret is a second password for risky actions. You make it in **Admin Access** on the server's own computer, or set it as `ADMIN_SECRET` in the server's `.env` file. See [Admin Access](../REMOTE_ACCESS.md#admin-access-and-privileged-actions).
 - Add `SIDECAR_RUNTIME_INSTALL_ENABLED=true` to the server `.env` file, then restart Marinara. The `.env` file is a text file in the Marinara folder. See [Edit the .env file](../CONFIGURATION.md#edit-the-env-file).
 
 Marinara downloads only the llama.cpp, MLX, and uv versions approved for your release, and checks each file's size and SHA-256 checksum before it runs anything.

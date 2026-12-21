@@ -6,10 +6,16 @@
  * role-only bodies (the character summary and greeting/onboarding dialogue)
  * through a field's `render`; variable chips stay at the callsite.
  */
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import { CARD_FIELD_KEYS } from "@marinara-engine/shared";
-import type { CardFieldAlternative, CardFieldDraft, CardFieldKey } from "@marinara-engine/shared";
+import type {
+  CardFieldAlternative,
+  CardFieldDraft,
+  CardFieldGenerationDraft,
+  CardFieldKey,
+  WardrobeItem,
+} from "@marinara-engine/shared";
 
 import { CardFieldAlternatives } from "../characters/CardFieldAlternatives";
 import { CardFieldWand } from "../characters/CardFieldWand";
@@ -19,12 +25,14 @@ import {
   AppearanceTabHint,
   AppearanceTabs,
   changeImageTags,
+  changeNegativeImageTags,
+  NegativeImageTagsField,
   type AppearanceImageTagsState,
   type AppearanceTab,
 } from "./AppearanceImageTags";
 import { CardProseDescription, CardProseTextarea, type CardProseVariant } from "./CardProse";
-
-export type CardFieldsTabLabels = ReturnType<typeof useCardFieldGeneration>["labels"];
+import { CardWardrobe } from "./CardWardrobe";
+import type { CardWardrobeJumps } from "./use-wardrobe-sprite-jumps";
 
 export type CardFieldsTabFieldContext = {
   value: string;
@@ -76,8 +84,15 @@ export type CardFieldsTabProps = {
   imageAppearance: CardFieldsTabImageAppearance;
   alternatives: CardFieldAlternative[];
   onAlternativesChange: (alternatives: CardFieldAlternative[]) => void;
-  /** Persona derives jump labels from the generation labels; character's are static. */
-  renderJumps: (labels: CardFieldsTabLabels) => ReactNode;
+  /** Lays the fields out; `renderFields` renders the given fields in the `fields` order. */
+  children: (renderFields: (...keys: CardFieldKey[]) => ReactNode) => ReactNode;
+  /** The card's wardrobe (#10061), shown right after Appearance. */
+  wardrobe: WardrobeItem[];
+  onWardrobeChange: (items: WardrobeItem[]) => void;
+  /** Jumps between a wardrobe item and its sprite folder (#10095), from `useWardrobeSpriteJumps`. */
+  wardrobeJumps?: CardWardrobeJumps;
+  /** The card's avatar: the likeness reference when a wardrobe item's picture is generated (#10462). */
+  avatarUrl?: string | null;
   /** Content shown above the alternatives selector, e.g. variable chips. */
   renderFooter?: (key: CardFieldKey) => ReactNode;
   onTextareaRef?: (key: CardFieldKey, element: HTMLTextAreaElement | null) => void;
@@ -94,16 +109,27 @@ export function CardFieldsTab({
   imageAppearance,
   alternatives,
   onAlternativesChange,
-  renderJumps,
+  children,
+  wardrobe,
+  onWardrobeChange,
+  wardrobeJumps,
+  avatarUrl,
   renderFooter,
   onTextareaRef,
   onFieldFocus,
 }: CardFieldsTabProps) {
   // Only the card fields: persona passes its whole form as `values`, and this
-  // draft is posted with every generation request.
+  // draft is posted with every generation request. The image tags ride along for
+  // the Image tags wand (#9640), which keeps the author's own tags.
   const card = { name } as CardFieldDraft;
   for (const key of CARD_FIELD_KEYS) card[key] = values[key];
-  const generation = useCardFieldGeneration(variant, entityId, card, onFieldChange);
+  const generationDraft: CardFieldGenerationDraft = { ...card, imageAppearance: imageAppearance.value };
+  const generation = useCardFieldGeneration<CardFieldKey | "imageAppearance">(
+    variant,
+    entityId,
+    generationDraft,
+    (key, text) => (key === "imageAppearance" ? changeImageTags(imageAppearance, text) : onFieldChange(key, text)),
+  );
   const { t: localizeUi } = useUiTranslation();
   const [appearanceTab, setAppearanceTab] = useState<AppearanceTab>("prose");
 
@@ -147,6 +173,7 @@ export function CardFieldsTab({
       return (
         <CardProseDescription
           variant={variant}
+          cardId={entityId}
           value={value}
           onChange={onChange}
           subtitle={field.subtitle}
@@ -164,6 +191,7 @@ export function CardFieldsTab({
         <CardProseTextarea
           key="appearance-image-tags"
           variant={variant}
+          cardId={entityId}
           mariField={imageAppearance.mariField}
           title={field.title}
           subtitle={field.subtitle}
@@ -174,11 +202,25 @@ export function CardFieldsTab({
           placeholder={localizeUi("ui.characters.charactercardtab.imageAppearancePlaceholder")}
           rows={field.rows}
           textareaClassName={imageAppearance.enabled ? undefined : "opacity-60"}
-          // No wand here: it writes the Appearance prose, which this tab hides.
+          // Its own wand: tags drawn from the prose; the prose wand would write the hidden prose.
+          actions={
+            <CardFieldWand
+              label={generation.labels.imageAppearance}
+              onGenerate={() => void generation.generate("imageAppearance")}
+              disabled={!entityId || generation.isPending}
+              loading={generation.pendingField === "imageAppearance"}
+              field="imageAppearance"
+            />
+          }
           belowHeader={appearanceTabs}
           footer={
             <>
               <AppearanceTabHint tab="imageTags" state={imageAppearance} />
+              <NegativeImageTagsField
+                enabled={imageAppearance.enabled}
+                value={imageAppearance.negative}
+                onChange={(next) => changeNegativeImageTags(imageAppearance, next)}
+              />
               {/* No variable chips: they insert into the Appearance prose, which this tab hides. */}
               {alternativesFooter}
             </>
@@ -190,6 +232,7 @@ export function CardFieldsTab({
       <CardProseTextarea
         key={field.key === "appearance" ? "appearance-prose" : undefined}
         variant={variant}
+        cardId={entityId}
         mariField={field.mariField}
         title={field.title}
         subtitle={field.subtitle}
@@ -220,14 +263,36 @@ export function CardFieldsTab({
 
   return (
     <>
-      {renderJumps(generation.labels)}
-      <div className="space-y-10">
-        {fields.map((field) => (
-          <EditorSectionAnchor key={field.key} id={field.sectionId}>
-            {renderField(field)}
-          </EditorSectionAnchor>
-        ))}
-      </div>
+      {children((...keys) =>
+        fields
+          .filter((field) => keys.includes(field.key))
+          .map((field) => (
+            <Fragment key={field.key}>
+              <EditorSectionAnchor id={field.sectionId}>{renderField(field)}</EditorSectionAnchor>
+              {field.key === "appearance" && (
+                <EditorSectionAnchor id={`${variant}-card-wardrobe`}>
+                  <CardWardrobe
+                    variant={variant}
+                    entityId={entityId}
+                    entityName={name}
+                    items={wardrobe}
+                    onChange={onWardrobeChange}
+                    card={{
+                      name,
+                      description: values.description ?? "",
+                      appearance: values.appearance ?? "",
+                      imageAppearance: imageAppearance.value,
+                      imageAppearanceEnabled: imageAppearance.enabled,
+                      imageNegativeTags: imageAppearance.negative,
+                      avatarUrl: avatarUrl ?? null,
+                    }}
+                    {...wardrobeJumps}
+                  />
+                </EditorSectionAnchor>
+              )}
+            </Fragment>
+          )),
+      )}
     </>
   );
 }

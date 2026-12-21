@@ -8,7 +8,10 @@ const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.u
 const PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-test("image captioning prompt shows under the toggle, saves, and resets", async ({ page, request }, testInfo) => {
+test("image captioning prompt shows under the toggle, saves, and resets @desktop-only", async ({
+  page,
+  request,
+}, testInfo) => {
   const connection = await (
     await request.post("/api/connections", {
       data: { name: "Caption prompt fixture", provider: "custom", model: "fixture", baseUrl: "http://127.0.0.1:9/v1" },
@@ -37,7 +40,7 @@ test("image captioning prompt shows under the toggle, saves, and resets", async 
     );
     const section = page.locator('.mari-chat-settings-drawer [data-chat-settings-section="advanced-parameters"]');
     const prompt = section.getByRole("textbox", { name: "Captioning Prompt", exact: true });
-    const reset = section.getByRole("button", { name: "Reset to default prompt", exact: true });
+    const reset = section.getByRole("button", { name: "Use the Image reading prompt", exact: true });
     const openSettings = async () => {
       await page.getByRole("button", { name: "Chat Settings", exact: true }).filter({ visible: true }).click();
       await section.getByText("Advanced Parameters", { exact: true }).click();

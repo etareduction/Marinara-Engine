@@ -1,16 +1,25 @@
-// ──────────────────────────────────────────────
-// Professor Mari workspace tool commands
-// ──────────────────────────────────────────────
-import { constants, existsSync } from "node:fs";
-import { copyFile, link, mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+  copyNewFile,
+  fileInfo,
+  hardLinkFile,
+  listFolderEntries,
+  makeFolder,
+  pathExists,
+  removeEmptyFolder,
+  removeFile,
+  writeFileBytes,
+} from "../../platform/files.js";
+import { basename, dirname, fileURLToPath, join, relative, resolve } from "../../platform/host-path.js";
+import { readWorkspaceText, writeWorkspaceText } from "../../platform/workspace-change-files.js";
 import type { FastifyInstance } from "fastify";
 import { executeMariDecisionAction, withMariDecisionContext } from "./decision-authoring.js";
 import { getFileStorageDir, getMonorepoRoot, getPort, getServerProtocol } from "../../config/runtime-config.js";
 import { DATA_DIR } from "../../utils/data-dir.js";
+import { dataPath } from "../../platform/data-layout.js";
 import { logger } from "../../lib/logger.js";
+import { matchingIndexesWithTimeout } from "../lorebook/regex-timeout.js";
 import {
+  documentationOverview,
   formatDocumentationRead,
   formatDocumentationSearch,
   readCanonicalDocumentation,
@@ -34,9 +43,10 @@ import {
   quarantineNewRootSecrets,
   snapshotSensitiveWorkspaceFiles,
   spawnWorkspaceSandboxedShell,
+  workspaceShellRefusal,
   type SensitiveScanResult,
   type SensitiveWorkspaceSnapshot,
-} from "./workspace-shell-sandbox.js";
+} from "../../platform/workspace-shell-sandbox.js";
 import { personalServerExtensionRuntime } from "../extensions/personal-server-extension-runtime.js";
 import {
   BUILD_OUTPUT_WRITE_REFUSAL,
@@ -79,24 +89,35 @@ import {
   isMutatingWorkspaceCommand,
   isPreviewOnlyAppDataCommand,
   isReadOnlyWorkspaceCommand,
-  isWithin,
   normalizeSlashPath,
   numberArg,
   packageServiceInput,
-  parseDirectMariArgv,
   powershellQuote,
-  prependPathEntry,
   shellQuote,
   stringArg,
   stringifyOutput,
   upsertTraceTool,
-  windowsShellCompatibilityIssue,
   workspaceCommandValidationIssue,
-  workspaceMutationTargetForPath,
   readStoredMariSkillGate,
 } from "./workspace-agent.service.js";
+import {
+  isWithin,
+  parseDirectMariArgv,
+  prependPathEntry,
+  windowsShellCompatibilityIssue,
+  workspaceMutationTargetForPath,
+} from "../../platform/workspace-paths.js";
 import { isRecord } from "../../utils/large-json.js";
 import { createAppSettingsStorage } from "../storage/app-settings.storage.js";
+
+// The model writes grep and find patterns, and they run on the server's event loop. One test stops at the first limit
+// and one grep or find call at the second, so a pattern that backtracks without end cannot stall the server file after
+// file. A grep of this whole repository spends about half a second testing on a laptop.
+const PATTERN_TIMEOUT_MS = 1_000;
+const PATTERN_BUDGET_MS = 5_000;
+
+/** What one grep or find call has left of PATTERN_BUDGET_MS. */
+type PatternBudget = { leftMs: number };
 
 export type WorkspaceRunScope = {
   permissionsMode: MariPermissionsMode;
@@ -356,7 +377,11 @@ export class WorkspaceCommands {
       const result = typeof execution === "string" ? execution : execution.output;
       // #7999: near the top, so output compaction cannot cut the note off; under a leading sentinel,
       // which the dry-run and read-back guards only trust on line 1.
-      const sentinel = leadingSentinel(result);
+      // Guide links rely on the returned path and heading staying at the start of a successful read.
+      const sentinel =
+        command.name === "docs_read" && result.startsWith("Source: ")
+          ? result.split("\n\n", 1)[0]
+          : leadingSentinel(result);
       const notes = argumentNotes.join("\n");
       const output = !argumentNotes.length
         ? result
@@ -397,12 +422,13 @@ export class WorkspaceCommands {
         input,
         output: compacted,
         success: true,
+        ...(typeof execution !== "string" && execution.guide ? { guide: execution.guide } : {}),
         ...(images ? { images } : {}),
       };
     } catch (err) {
       const output = err instanceof Error ? err.message : String(err);
       const endedAt = Date.now();
-      // Slice 87: an apply that did not save leaves its "Not saved" card on the message.
+      // An apply that did not save leaves its "Not saved" card on the message.
       const failed =
         err instanceof Error ? (err as { actionResult?: MariWorkspaceActionResult }).actionResult : undefined;
       if (failed) {
@@ -447,17 +473,22 @@ export class WorkspaceCommands {
       case "docs_search": {
         const query = stringArg(command.arguments, "query");
         const limit = numberArg(command.arguments, "limit", 5, 1, 8);
-        return formatDocumentationSearch(query, await searchCanonicalDocumentation(this.workspaceRoot, query, limit));
+        const search = await searchCanonicalDocumentation(this.workspaceRoot, query, limit);
+        return formatDocumentationSearch(query, search);
       }
-      case "docs_read":
-        return formatDocumentationRead(
-          await readCanonicalDocumentation(
-            this.workspaceRoot,
-            stringArg(command.arguments, "path"),
-            stringArg(command.arguments, "heading") || undefined,
-            numberArg(command.arguments, "maxChars", 8_000, 1_000, 16_000),
-          ),
+      case "docs_read": {
+        const result = await readCanonicalDocumentation(
+          this.workspaceRoot,
+          stringArg(command.arguments, "path"),
+          stringArg(command.arguments, "heading") || undefined,
+          numberArg(command.arguments, "maxChars", 8_000, 1_000, 16_000),
         );
+        const guide = documentationOverview(result);
+        return {
+          output: formatDocumentationRead(result),
+          guide: guide ?? { path: result.path, heading: result.heading, text: result.content },
+        };
+      }
       case "read":
         return this.commandRead(command.arguments);
       case "ls":
@@ -465,7 +496,7 @@ export class WorkspaceCommands {
       case "find":
         return this.commandFind(command.arguments);
       case "grep":
-        return this.commandGrep(command.arguments);
+        return this.commandGrep(command.arguments, signal);
       case "write":
         return this.commandWrite(command.arguments);
       case "edit":
@@ -532,13 +563,13 @@ export class WorkspaceCommands {
 
   private async commandRead(args: Record<string, unknown>): Promise<string> {
     const filePath = this.resolveWorkspacePath(stringArg(args, "path"), { readOnly: true });
-    const stats = await stat(filePath);
-    if (!stats.isFile())
+    const stats = await fileInfo(filePath);
+    if (!stats.isFile)
       throw new Error(`read path must be a file: ${this.displayPath(filePath)} is a directory. Use ls to list it.`);
     if (stats.size > COMMAND_FILE_READ_LIMIT) {
       return `File ${this.displayPath(filePath)} is ${stats.size} bytes; refusing to read more than ${COMMAND_FILE_READ_LIMIT} bytes. Use grep or a narrower file.`;
     }
-    const text = await readFile(filePath, "utf8");
+    const text = await readWorkspaceText(filePath);
     const lines = text.split(/\r?\n/);
     const offset = numberArg(args, "offset", 1, 1, Math.max(1, lines.length));
     const limit = numberArg(args, "limit", 2000, 1, 2000);
@@ -558,13 +589,13 @@ export class WorkspaceCommands {
 
   private async commandLs(args: Record<string, unknown>): Promise<string> {
     const dirPath = this.resolveWorkspacePath(stringArg(args, "path", "."), { readOnly: true });
-    const stats = await stat(dirPath);
-    if (!stats.isDirectory())
+    const stats = await fileInfo(dirPath);
+    if (!stats.isDirectory)
       throw new Error(`ls path must be a directory: ${this.displayPath(dirPath)} is a file. Use read to open it.`);
     const limit = numberArg(args, "limit", 500, 1, 1000);
-    const entries = await readdir(dirPath, { withFileTypes: true });
+    const entries = await listFolderEntries(dirPath);
     const names = entries
-      .map((entry) => `${entry.name}${entry.isDirectory() ? "/" : ""}`)
+      .map((entry) => `${entry.name}${entry.isDirectory ? "/" : ""}`)
       .sort((a, b) => a.localeCompare(b))
       .slice(0, limit);
     const truncated = entries.length > names.length;
@@ -581,46 +612,67 @@ export class WorkspaceCommands {
     const files: string[] = [];
     const visit = async (dir: string) => {
       if (files.length >= limit) return;
-      const entries = await readdir(dir, { withFileTypes: true });
+      const entries = await listFolderEntries(dir);
       for (const entry of entries) {
         if (files.length >= limit) return;
-        if (entry.isDirectory() && SKIPPED_DIRS.has(entry.name)) continue;
+        if (entry.isDirectory && SKIPPED_DIRS.has(entry.name)) continue;
         const absolute = join(dir, entry.name);
         if (workspacePathAccessPolicy(this.workspaceRoot, absolute) === "forbidden") continue;
-        if (entry.isDirectory()) await visit(absolute);
-        else if (entry.isFile()) files.push(absolute);
+        if (entry.isDirectory) await visit(absolute);
+        else if (entry.isFile) files.push(absolute);
       }
     };
     await visit(root);
     return files;
   }
 
-  private matchesGlob(absolute: string, glob: string): boolean {
-    const rel = normalizeSlashPath(relative(this.workspaceRoot, absolute));
-    const base = normalizeSlashPath(relative(dirname(absolute), absolute));
+  /** The indexes of the texts a model-written pattern matches, or a clear error when it takes too long. */
+  private patternMatches(regex: RegExp, texts: readonly string[], what: string, budget: PatternBudget): number[] {
+    const startedAt = performance.now();
+    try {
+      const timeoutMs = Math.min(PATTERN_TIMEOUT_MS, Math.ceil(budget.leftMs));
+      if (timeoutMs <= 0) throw new Error("Script execution timed out.");
+      return matchingIndexesWithTimeout(regex, texts, timeoutMs);
+    } catch (error) {
+      if (!String(error instanceof Error ? error.message : error).includes("timed out")) throw error;
+      throw new Error(
+        `The ${what} took too long to test (over ${PATTERN_TIMEOUT_MS / 1000}s for one file or ${PATTERN_BUDGET_MS / 1000}s in all) and was stopped. Use a simpler pattern, or literal:true for plain text.`,
+      );
+    } finally {
+      budget.leftMs -= performance.now() - startedAt;
+    }
+  }
+
+  /** The files whose workspace path or name matches the glob. */
+  private filterByGlob(files: string[], glob: string, budget: PatternBudget): string[] {
     const pattern = glob || "**/*";
     const patterns = pattern.startsWith("**/") ? [pattern, pattern.slice(3)] : [pattern];
-    return patterns.some((candidate) => {
-      const matcher = globToRegExp(candidate);
-      return matcher.test(rel) || matcher.test(base);
-    });
+    // Two texts per file: its path in the workspace, then its name.
+    const texts = files.flatMap((file) => [normalizeSlashPath(relative(this.workspaceRoot, file)), basename(file)]);
+    const matched = new Set<number>();
+    for (const candidate of patterns) {
+      for (const index of this.patternMatches(globToRegExp(candidate), texts, `glob ${glob}`, budget)) {
+        matched.add(Math.floor(index / 2));
+      }
+    }
+    return files.filter((_, index) => matched.has(index));
   }
 
   private async commandFind(args: Record<string, unknown>): Promise<string> {
     const root = this.resolveWorkspacePath(stringArg(args, "path", "."), { readOnly: true });
-    const stats = await stat(root);
+    const stats = await fileInfo(root);
     const pattern = stringArg(args, "pattern", "**/*");
     const limit = numberArg(args, "limit", 1000, 1, 2000);
-    const files = stats.isFile() ? [root] : await this.walkFiles(root);
-    const matched = files.filter((file) => this.matchesGlob(file, pattern)).slice(0, limit);
+    const files = stats.isFile ? [root] : await this.walkFiles(root);
+    const matched = this.filterByGlob(files, pattern, { leftMs: PATTERN_BUDGET_MS }).slice(0, limit);
     return matched.length
       ? matched.map((file) => this.displayPath(file)).join("\n")
       : `No files matched ${pattern} under ${this.displayPath(root)}.`;
   }
 
-  private async commandGrep(args: Record<string, unknown>): Promise<string> {
+  private async commandGrep(args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
     const root = this.resolveWorkspacePath(stringArg(args, "path", "."), { readOnly: true });
-    const stats = await stat(root);
+    const stats = await fileInfo(root);
     const pattern = stringArg(args, "pattern");
     if (!pattern) throw new Error("grep requires pattern");
     const glob = stringArg(args, "glob", "**/*");
@@ -630,25 +682,30 @@ export class WorkspaceCommands {
     const literal = booleanArg(args, "literal");
     const matcher = literal ? null : new RegExp(pattern, ignoreCase ? "i" : "");
     const literalNeedle = ignoreCase ? pattern.toLowerCase() : pattern;
-    const files = stats.isFile() ? [root] : (await this.walkFiles(root)).filter((file) => this.matchesGlob(file, glob));
+    const budget: PatternBudget = { leftMs: PATTERN_BUDGET_MS };
+    const files = stats.isFile ? [root] : this.filterByGlob(await this.walkFiles(root), glob, budget);
     const output: string[] = [];
     for (const file of files) {
       if (output.length >= limit) break;
-      const fileStats = await stat(file);
+      // Stop ends a long grep between files.
+      signal.throwIfAborted();
+      const fileStats = await fileInfo(file);
       if (fileStats.size > 1_000_000) continue;
       let text = "";
       try {
-        text = await readFile(file, "utf8");
+        text = await readWorkspaceText(file);
       } catch {
         continue;
       }
       if (text.includes("\u0000")) continue;
       const lines = text.split(/\r?\n/);
-      for (let index = 0; index < lines.length && output.length < limit; index += 1) {
-        const line = lines[index] ?? "";
-        const haystack = ignoreCase ? line.toLowerCase() : line;
-        const matched = literal ? haystack.includes(literalNeedle) : matcher!.test(line);
-        if (!matched) continue;
+      const hits = literal
+        ? lines.flatMap((line, index) =>
+            (ignoreCase ? line.toLowerCase() : line).includes(literalNeedle) ? [index] : [],
+          )
+        : this.patternMatches(matcher!, lines, `pattern ${pattern}`, budget);
+      for (const index of hits) {
+        if (output.length >= limit) break;
         const start = Math.max(0, index - context);
         const end = Math.min(lines.length - 1, index + context);
         for (let lineIndex = start; lineIndex <= end && output.length < limit; lineIndex += 1) {
@@ -681,8 +738,8 @@ export class WorkspaceCommands {
         "The file was not changed. Continue with unrelated source work, but do not claim this change is applied.",
       ].join("\n");
     }
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, content, "utf8");
+    await makeFolder(dirname(filePath));
+    await writeWorkspaceText(filePath, content);
     return `Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${this.displayPath(filePath)}.`;
   }
 
@@ -702,13 +759,13 @@ export class WorkspaceCommands {
     // A copy only reads its source, so a build file may be copied out but never in.
     const source = this.ordinaryMutationPath(stringArg(args, "source"), { readOnly: true });
     const destination = this.ordinaryMutationPath(stringArg(args, "destination"), { allowMissing: true });
-    if (!(await stat(source)).isFile())
+    if (!(await fileInfo(source)).isFile)
       throw new Error(
         `copy source must be a file: ${this.displayPath(source)} is a directory. Copy one file at a time.`,
       );
-    await mkdir(dirname(destination), { recursive: true });
+    await makeFolder(dirname(destination));
     try {
-      await copyFile(source, destination, constants.COPYFILE_EXCL);
+      await copyNewFile(source, destination);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("copy destination already exists");
       throw error;
@@ -719,21 +776,21 @@ export class WorkspaceCommands {
   private async commandMove(args: Record<string, unknown>): Promise<string> {
     const source = this.ordinaryMutationPath(stringArg(args, "source"));
     const destination = this.ordinaryMutationPath(stringArg(args, "destination"), { allowMissing: true });
-    if (!(await stat(source)).isFile())
+    if (!(await fileInfo(source)).isFile)
       throw new Error(
         `move source must be a file: ${this.displayPath(source)} is a directory. Move one file at a time.`,
       );
-    await mkdir(dirname(destination), { recursive: true });
+    await makeFolder(dirname(destination));
     try {
       // A hard link is an atomic, no-replace claim on the destination and keeps
       // it tied to the exact source inode until the source name is removed.
-      await link(source, destination);
+      await hardLinkFile(source, destination);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST") throw new Error("move destination already exists");
       if (code !== "EXDEV" && code !== "EPERM") throw error;
       try {
-        await copyFile(source, destination, constants.COPYFILE_EXCL);
+        await copyNewFile(source, destination);
       } catch (copyError) {
         if ((copyError as NodeJS.ErrnoException).code === "EEXIST") {
           throw new Error("move destination already exists");
@@ -742,9 +799,9 @@ export class WorkspaceCommands {
       }
     }
     try {
-      await unlink(source);
+      await removeFile(source);
     } catch (error) {
-      await unlink(destination).catch(() => undefined);
+      await removeFile(destination).catch(() => undefined);
       throw error;
     }
     return `Moved ${this.displayPath(source)} to ${this.displayPath(destination)}.`;
@@ -752,9 +809,9 @@ export class WorkspaceCommands {
 
   private async commandRemove(args: Record<string, unknown>): Promise<string> {
     const target = this.ordinaryMutationPath(stringArg(args, "path"));
-    const targetStat = await stat(target);
-    if (targetStat.isFile()) await unlink(target);
-    else if (targetStat.isDirectory()) await rmdir(target);
+    const targetStat = await fileInfo(target);
+    if (targetStat.isFile) await removeFile(target);
+    else if (targetStat.isDirectory) await removeEmptyFolder(target);
     else throw new Error("remove path must be a file or empty directory");
     return `Removed ${this.displayPath(target)}.`;
   }
@@ -768,7 +825,7 @@ export class WorkspaceCommands {
     if (edits.length === 0) {
       throw new Error('edit needs a non-empty "edits" array: [{"oldText":"exact old lines","newText":"replacement"}].');
     }
-    const text = await readFile(filePath, "utf8");
+    const text = await readWorkspaceText(filePath);
     const ranges: Array<{ start: number; end: number; oldText: string; newText: string }> = [];
     for (const rawEdit of edits) {
       if (!isRecord(rawEdit) || typeof rawEdit.oldText !== "string" || typeof rawEdit.newText !== "string") {
@@ -815,7 +872,7 @@ export class WorkspaceCommands {
         "The file was not changed. Continue with unrelated source work, but do not claim this change is applied.",
       ].join("\n");
     }
-    await writeFile(filePath, next, "utf8");
+    await writeWorkspaceText(filePath, next);
     return `Applied ${ranges.length} edit${ranges.length === 1 ? "" : "s"} to ${this.displayPath(filePath)}.`;
   }
 
@@ -883,11 +940,17 @@ export class WorkspaceCommands {
     }
     // #6984: the sandbox keeps build output read-only; refuse the common write shapes loudly first.
     if (bashCommandWritesBuildOutput(command)) throw new Error(BUILD_OUTPUT_WRITE_REFUSAL);
+    // #10138: with no sandbox (Termux reports "android") refuse before the scan below. It walks the whole
+    // workspace without watching Stop, so on a phone the refusal could take minutes and Stop waited for it.
+    const shellSandbox = getWorkspaceShellSandboxStatus();
+    if (!shellSandbox.available) throw new Error(workspaceShellRefusal(shellSandbox.reason));
     // #5786: the deny list is spawn-time-only, so a command can create a NEW
     // sensitive-by-name file no rule covers. Fingerprint the sensitive set
     // before the run; whatever changed unreviewed afterwards is reverted and
     // staged for approval - the net under the pre-execution heuristics above.
     const sensitiveSnapshot = await snapshotSensitiveWorkspaceFiles(this.workspaceRoot);
+    // A Stop during that scan starts nothing: no command has run yet, so there is no aftermath to check.
+    signal.throwIfAborted();
     const sandboxed = await spawnWorkspaceSandboxedShell({
       command: codeCheck ? "pnpm check" : command,
       workspaceRoot: this.workspaceRoot,
@@ -906,8 +969,8 @@ export class WorkspaceCommands {
         let stderr = "";
         let settled = false;
         let timedOut = false;
-        let graceTimer: NodeJS.Timeout | null = null;
-        let hardKillTimer: NodeJS.Timeout | null = null;
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        let hardKillTimer: ReturnType<typeof setTimeout> | null = null;
         const finish = (callback: () => void) => {
           if (settled) return;
           settled = true;
@@ -1055,11 +1118,11 @@ export class WorkspaceCommands {
           continue;
         }
         if (hit.change === "created") {
-          await unlink(hit.absolutePath);
+          await removeFile(hit.absolutePath);
         } else if (hit.beforeContent !== null) {
           // Bytes, not text: a utf8 round-trip would corrupt binary
           // lockfiles (bun.lockb) on restore.
-          await writeFile(hit.absolutePath, hit.beforeContent);
+          await writeFileBytes(hit.absolutePath, hit.beforeContent);
         } else {
           lines.push(
             `Unreviewed change to sensitive file ${shownPath} could not be reverted (pre-run content was not retainable); ask the user to inspect it.`,
@@ -1210,7 +1273,7 @@ export class WorkspaceCommands {
       // #7949 run 3: refusing before the call ran hid its own error (a bogus `linked_characters`
       // field), so a 12b fixed one problem per round. A dry run of the same call saves nothing and
       // names that error in the same answer.
-      // T15 (round 2): the same holds for a missing "apply", which only showed on the resend.
+      // The same holds for a missing "apply", which only showed on the resend.
       const { result: probe, savesWithoutApply } = await probeAppDataCall(() =>
         service.executeAction({ ...envelope, apply: false }),
       );
@@ -1229,7 +1292,7 @@ ${missingApplyMessage(action, args)}`
             : gate,
       );
     }
-    // Slice 87: every applied change keeps a restore copy in every permissions mode; the mode only
+    // Every applied change keeps a restore copy in every permissions mode; the mode only
     // decides whether she asks first.
     const result = await service.executeAction(envelope);
     // #7949 run 3: a 12b sent one character.update without "apply" five times; each dry run read as a
@@ -1306,8 +1369,8 @@ ${missingApplyMessage(action, args)}`
   }
 
   async ensureMariCliShim() {
-    const binDir = join(DATA_DIR, ".mari-workspace", "bin");
-    await mkdir(binDir, { recursive: true });
+    const binDir = dataPath(DATA_DIR, "mariWorkspace", "bin");
+    await makeFolder(binDir);
     const posixCliPath = join(binDir, "mari");
     const cmdCliPath = join(binDir, "mari.cmd");
     const powershellCliPath = join(binDir, "mari.ps1");
@@ -1344,12 +1407,12 @@ if (Test-Path -LiteralPath $DistCli) {
 exit $LASTEXITCODE
 `;
     await Promise.all([
-      writeFile(posixCliPath, posixScript, { mode: 0o755 }),
-      writeFile(cmdCliPath, cmdScript),
-      writeFile(powershellCliPath, powershellScript),
+      writeWorkspaceText(posixCliPath, posixScript, 0o755),
+      writeWorkspaceText(cmdCliPath, cmdScript),
+      writeWorkspaceText(powershellCliPath, powershellScript),
     ]);
     this.withMariRuntimeEnv(process.env, binDir);
-    if (!existsSync(posixCliPath) || !existsSync(cmdCliPath) || !existsSync(powershellCliPath)) {
+    if (!pathExists(posixCliPath) || !pathExists(cmdCliPath) || !pathExists(powershellCliPath)) {
       logger.warn("[Professor Mari] failed to create one or more mari CLI shims at %s", binDir);
     }
     return binDir;

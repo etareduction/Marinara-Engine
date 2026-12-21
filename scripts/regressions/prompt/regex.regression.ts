@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { applyRegexReplacement, createRegexScriptSchema, isPatternSafe } from "../../../packages/shared/src/index.js";
+import {
+  applyRegexReplacement,
+  applyRegexScriptReplacement,
+  createRegexScriptSchema,
+  isPatternSafe,
+} from "../../../packages/shared/src/index.js";
 import {
   CLEAN_HTML_FIND_REGEX,
   CLEAN_HTML_ID,
@@ -9,6 +14,13 @@ import {
 } from "../../../packages/server/src/db/seed-regex.js";
 import { applyRegexScriptsToPromptText } from "../../../packages/server/src/services/regex/regex-application.js";
 import { scopeIndividualGroupMessagesForTarget } from "../../../packages/server/src/services/generation/prompt-message-scope.js";
+import {
+  createRegexScriptExport,
+  getRegexImportEntries,
+  normalizeRegexImportEntry,
+  regexImportSkipReason,
+} from "../../../packages/client/src/lib/regex-script-transfer.js";
+import { translate } from "../../../packages/client/src/localization/i18n.js";
 import { type RegressionCase, runNamedCases } from "../fixtures/named-cases.js";
 import "../fixtures/regression-agent-definitions.js";
 
@@ -216,6 +228,121 @@ const cases: RegressionCase[] = [
       assert.equal(scoped.length, 2);
       assert.deepEqual(scoped[0]?.images, images);
       assert.deepEqual(scoped[1]?.files, files);
+    },
+  },
+  {
+    name: "SillyTavern trim strings touch only the matched text, and nothing when the pattern misses",
+    run() {
+      const stripOoc = {
+        enabled: "true",
+        findRegex: "\\(OOC:[^)]*\\)",
+        replaceString: "",
+        trimStrings: '[" "]',
+        trimScope: "match",
+        flags: "g",
+        placement: '["ai_output"]',
+        applyMode: "prompt",
+      };
+      assert.equal(
+        applyRegexScriptsToPromptText("Hello there (OOC: hi) friend", [stripOoc], "ai_output", 0),
+        "Hello there  friend",
+      );
+      assert.equal(applyRegexScriptsToPromptText("No match here", [stripOoc], "ai_output", 0), "No match here");
+      // The same script with Marinara's rule trims the whole result, matched or not, as it always has.
+      const wholeResult = { ...stripOoc, trimScope: "result" };
+      assert.equal(applyRegexScriptsToPromptText("No match here", [wholeResult], "ai_output", 0), "Nomatchhere");
+      assert.equal(applyRegexScriptsToPromptText("Hello (OOC: hi) you", [wholeResult], "ai_output", 0), "Helloyou");
+      // Left out = Marinara's rule.
+      assert.equal(
+        applyRegexScriptReplacement("a *b* c *d*", /\*b\*/g, "<i>$&</i>", { trimStrings: ["*"] }),
+        "a <i>b</i> c d",
+      );
+      assert.equal(
+        applyRegexScriptReplacement("a *b* c *d*", /\*b\*/g, "<i>{{match}}</i>", {
+          trimStrings: ["*"],
+          trimScope: "match",
+        }),
+        "a <i>b</i> c *d*",
+      );
+      // Literal text typed in Replace With is never trimmed.
+      assert.equal(
+        applyRegexScriptReplacement("x *b*", /\*b\*/g, "*[$0]*", { trimStrings: ["*"], trimScope: "match" }),
+        "x *[b]*",
+      );
+    },
+  },
+  {
+    name: "$0 and {{match}} put back the whole match, like SillyTavern",
+    run() {
+      assert.equal(
+        applyRegexReplacement("say (OOC: hi) ok", /\(OOC:(.*?)\)/g, "[{{match}}|$0|$1]"),
+        "say [(OOC: hi)|(OOC: hi)| hi] ok",
+      );
+      assert.equal(applyRegexReplacement("ab", /b/g, "[{{MATCH}}]"), "a[b]");
+      // A digit after {{match}} stays a digit, not part of a capture number.
+      assert.equal(applyRegexReplacement("ab", /a(b)/g, "{{match}}1"), "ab1");
+      assert.equal(applyRegexReplacement("ab", /(b)/g, "$$0"), "a$0");
+    },
+  },
+  {
+    name: "a regex export imports back as the same script, and a file with nothing that runs here is turned down",
+    run() {
+      const row = {
+        id: "regex-1",
+        name: "Strip OOC",
+        enabled: "false",
+        findRegex: String.raw`\(OOC:[^)]*\)`,
+        replaceString: "",
+        trimStrings: '[" "]',
+        trimScope: "match",
+        placement: '["ai_output","user_input"]',
+        flags: "g",
+        promptOnly: "true",
+        applyMode: "prompt",
+        targetCharacterIds: '["char-1"]',
+        targetPromptPresetIds: '["preset-1"]',
+        order: 2,
+        minDepth: 1,
+        maxDepth: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      const reimport = (file: unknown) =>
+        getRegexImportEntries(JSON.parse(JSON.stringify(file))).map((entry) => normalizeRegexImportEntry(entry, 10));
+      const imported = {
+        name: "Strip OOC",
+        enabled: false,
+        findRegex: row.findRegex,
+        replaceString: "",
+        trimStrings: [" "],
+        trimScope: "match",
+        placement: ["ai_output", "user_input"],
+        flags: "g",
+        promptOnly: true,
+        applyMode: "prompt",
+        targetCharacterIds: ["char-1"],
+        targetPromptPresetIds: ["preset-1"],
+        order: 12,
+        minDepth: 1,
+        maxDepth: null,
+      };
+      assert.deepEqual(reimport(createRegexScriptExport([row])), [imported]);
+      // A character's export leaves its character out: the import scopes the scripts to the character it lands on.
+      const characterExport = createRegexScriptExport([row], { withCharacterIds: false });
+      assert.equal("targetCharacterIds" in characterExport.regexScripts[0]!, false);
+      assert.deepEqual(reimport(characterExport), [{ ...imported, targetCharacterIds: [] }]);
+
+      // A SillyTavern file whose scripts run only on World Info, or have no pattern, imports nothing.
+      const sillyTavernFile = [
+        { scriptName: "Lore only", findRegex: "/x/g", replaceString: "", placement: [5] },
+        { scriptName: "No pattern", findRegex: "", replaceString: "", placement: [2] },
+      ];
+      assert.deepEqual(reimport(sillyTavernFile), [null, null]);
+      assert.deepEqual(sillyTavernFile.map(regexImportSkipReason), [
+        translate("ui.regex.importSkippedPlacement"),
+        null,
+      ]);
+      assert.deepEqual(getRegexImportEntries({ kind: "marinara.regex-scripts", regexScripts: [] }), []);
     },
   },
 ];

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { OpenAIProvider } from "../../../packages/server/src/services/llm/providers/openai.provider.js";
 import type { ChatMessage, ChatOptions } from "../../../packages/server/src/services/llm/base-provider.js";
 import { openCodeSessionHook } from "../../../packages/server/src/utils/opencode-session.js";
+import { startFakeProvider } from "../fixtures/fake-provider.js";
 import { postProcessMessages } from "../../../packages/server/src/routes/generate/generate-route-utils.js";
 import {
   createAdvancedMemoryPlacement,
@@ -14,10 +13,8 @@ import {
 // What OpenRouter's prompt-caching guide asks of each model family, as the request bodies Marinara sends:
 // https://openrouter.ai/docs/guides/best-practices/prompt-caching
 const bodies: Array<Record<string, any>> = [];
-const server = createServer(async (request, response) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk));
-  bodies.push(JSON.parse(Buffer.concat(chunks).toString() || "{}"));
+const server = await startFakeProvider((_request, response, raw) => {
+  bodies.push(JSON.parse(raw || "{}"));
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
     JSON.stringify({
@@ -26,8 +23,7 @@ const server = createServer(async (request, response) => {
     }),
   );
 });
-await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`;
+const base = `${server.origin}/api/v1`;
 const openRouter = new OpenAIProvider(base, "test", undefined, null, null, "openrouter");
 
 /** Runs `fn` inside a request for `chatId`, as the server's hook does. */
@@ -359,6 +355,11 @@ try {
       }
       previous = history;
     }
+    // Every tier from GPT-5.6 on takes the marks, those not in the sampling lists too.
+    for (const model of ["openai/gpt-6.1-terra", "openai/gpt-5.6-terra", "openai/gpt-7"]) {
+      const later = await send(roleplay, { model, enableCaching: true });
+      assert.deepEqual(later.prompt_cache_options, explicit, model);
+    }
     // Older GPT models cache on their own, as before.
     const older = await send(roleplay, { model: "openai/gpt-5.5", enableCaching: true });
     assert.equal(older.prompt_cache_options, undefined);
@@ -405,6 +406,5 @@ try {
     }
   });
 } finally {
-  server.closeAllConnections();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await server.close();
 }

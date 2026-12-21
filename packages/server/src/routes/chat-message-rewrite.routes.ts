@@ -7,7 +7,7 @@
 // the model answers with every changed message at once, so the rewrites are one continuous revision. With no count or
 // range it also chooses which messages change. Each rewrite is saved as a new swipe marked with its batch, so the
 // original stays one swipe back and the batch can be undone at once.
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../utils/sha256.js";
 import { extractLeadingThinkingBlocks } from "@marinara-engine/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
@@ -83,7 +83,7 @@ export interface ModelRewriteMark {
 }
 
 export function hashRewriteContent(content: string): string {
-  return createHash("sha256").update(content, "utf8").digest("hex");
+  return sha256Hex(content);
 }
 
 function readModelRewriteMark(extra: unknown): ModelRewriteMark | null {

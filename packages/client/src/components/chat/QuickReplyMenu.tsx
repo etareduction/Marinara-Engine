@@ -12,6 +12,7 @@ import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { MoreHorizontal } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { useDismiss } from "../../hooks/use-dismiss";
 import { useTranslation as useUiTranslation } from "react-i18next";
 
 export interface QuickReplyAction {
@@ -92,24 +93,19 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
     next?.button.focus();
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) {
-        setOpen(false);
+  // Escape and a press outside close it; keyboard focus that was in the rail goes back to the trigger.
+  useDismiss(
+    menuRef,
+    open,
+    () => {
+      const active = triggerRef.current?.ownerDocument.activeElement;
+      setOpen(false);
+      if (!active || active === active.ownerDocument.body || menuRef.current?.contains(active)) {
+        triggerRef.current?.focus();
       }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+    },
+    { openerRef: triggerRef },
+  );
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -189,11 +185,6 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
         event.preventDefault();
         focusMenuItem("last");
         break;
-      case "Escape":
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-        break;
     }
   };
 
@@ -209,7 +200,7 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
           value2: singleAction.description,
         })}
         className={cn(
-          "flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-all duration-200 focus-visible:ring-2 focus-visible:ring-foreground/20 sm:h-8 sm:w-8",
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all duration-200 focus-visible:ring-2 focus-visible:ring-foreground/20",
           !singleDisabled
             ? "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70 active:scale-90"
             : "cursor-not-allowed text-foreground/20",
@@ -222,7 +213,7 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
   }
 
   return (
-    <div ref={rootRef} className="relative flex h-11 w-11 shrink-0 items-center justify-center sm:h-8 sm:w-8">
+    <div ref={rootRef} className="relative flex h-8 w-8 shrink-0 items-center justify-center">
       <button
         ref={triggerRef}
         type="button"
@@ -234,7 +225,7 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         className={cn(
-          "flex h-11 w-11 items-center justify-center rounded-full transition-all duration-200 sm:h-8 sm:w-8",
+          "flex h-8 w-8 items-center justify-center rounded-full transition-all duration-200",
           open
             ? "bg-foreground/10 text-foreground/75 ring-1 ring-foreground/20"
             : !isDisabled
@@ -252,7 +243,7 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
             <div
               ref={menuRef}
               data-chat-input-popup="quick-reply"
-              className="fixed z-[9999]"
+              className="fixed z-(--mari-layer-popup)"
               style={{
                 top: menuPosition.top,
                 left: menuPosition.left,
@@ -335,7 +326,7 @@ export function QuickReplyMenu({ actions, disabled = false }: QuickReplyMenuProp
             </div>
           )}
         </AnimatePresence>,
-        document.body,
+        triggerRef.current?.ownerDocument.body ?? document.body,
       )}
     </div>
   );

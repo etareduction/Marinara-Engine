@@ -1,8 +1,8 @@
 import { useCallback, useMemo } from "react";
 import { useQueries } from "@tanstack/react-query";
-import type { PresentCharacter } from "@marinara-engine/shared";
+import { cardWardrobe, chatWardrobeAvatar, type PresentCharacter } from "@marinara-engine/shared";
 import { characterKeys } from "../../../hooks/use-characters";
-import { api } from "../../../lib/api-client";
+import { api, ApiError } from "../../../lib/api-client";
 import { parseCharacterDisplayData } from "../../../lib/character-display";
 import {
   mergeTrackerCardPortraitFields,
@@ -18,6 +18,8 @@ interface UseTrackerSpriteLookupOptions {
   enabled: boolean;
   chatCharacterIds: string[];
   presentCharacters: PresentCharacter[];
+  /** The chat's metadata, for what each character wears in it (#10274). */
+  chatMetadata: unknown;
 }
 
 interface TrackerLookupCharacterRow {
@@ -55,6 +57,7 @@ export function useTrackerSpriteLookup({
   enabled,
   chatCharacterIds,
   presentCharacters,
+  chatMetadata,
 }: UseTrackerSpriteLookupOptions) {
   const lookupCharacterIds = useMemo(
     () =>
@@ -86,7 +89,10 @@ export function useTrackerSpriteLookup({
     const idByName = buildCharacterLookupMap(displayRows);
 
     for (const character of rows) {
-      if (character.avatarPath) pictureById[character.id] = character.avatarPath;
+      // A worn item's avatar picture (#10274) stands in for the avatar; sprites and scene portraits still win.
+      const worn = chatWardrobeAvatar(chatMetadata, "character", character.id, cardWardrobe(character.data));
+      const picture = worn?.path ?? character.avatarPath;
+      if (picture) pictureById[character.id] = picture;
       const profileColors = getCharacterProfileColors(character.data);
       const preview = previewValues.get(`character:${character.id}`);
       if (preview && profileColors) {
@@ -101,7 +107,22 @@ export function useTrackerSpriteLookup({
     }
 
     return { knownIds, idByName, pictureById, profileColorsById };
-  }, [characterQueries, previewValues]);
+  }, [characterQueries, previewValues, chatMetadata]);
+  const pendingKey = enabled
+    ? lookupCharacterIds.filter((_id, index) => characterQueries[index]?.isPending).join("\0")
+    : "";
+  const failedKey = enabled
+    ? lookupCharacterIds
+        .filter((_id, index) => {
+          const query = characterQueries[index];
+          return !!query?.isError && !(query.error instanceof ApiError && query.error.status === 404);
+        })
+        .join("\0")
+    : "";
+  const pendingLookupIds = useMemo(() => new Set(pendingKey ? pendingKey.split("\0") : []), [pendingKey]);
+  const failedLookupIds = useMemo(() => new Set(failedKey ? failedKey.split("\0") : []), [failedKey]);
+  const hasPendingCharacterLookups = pendingLookupIds.size > 0;
+  const hasFailedCharacterLookups = failedLookupIds.size > 0;
 
   const resolveSpriteCharacterId = useCallback(
     (character: PresentCharacter) => {
@@ -116,5 +137,12 @@ export function useTrackerSpriteLookup({
     [characterSpriteLookup],
   );
 
-  return { characterSpriteLookup, resolveSpriteCharacterId };
+  return {
+    characterSpriteLookup,
+    pendingLookupIds,
+    failedLookupIds,
+    hasPendingCharacterLookups,
+    hasFailedCharacterLookups,
+    resolveSpriteCharacterId,
+  };
 }

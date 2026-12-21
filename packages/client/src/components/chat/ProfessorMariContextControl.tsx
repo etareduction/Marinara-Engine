@@ -7,10 +7,12 @@ import type { CharacterPreviewModel } from "../../lib/character-preview";
 import type { LorebookPreviewModel } from "../../lib/lorebook-preview";
 import { professorMariContextCount, professorMariContextFacets } from "../../lib/professor-mari-presentation";
 import { cn } from "../../lib/utils";
+import { useDismiss } from "../../hooks/use-dismiss";
 import { CharacterSubject } from "../characters/CharacterSubject";
 import { CommandCenterMedia } from "../command-center/CommandCenterMedia";
 import { LorebookSubject } from "../lorebooks/LorebookSubject";
 import { MariContextFacetChips } from "./MariContextFacetChips";
+import { NARROW_PHONE_QUERY, useMatchMedia } from "../../hooks/use-match-media";
 
 interface Props {
   context: ProfessorMariAskContext | null;
@@ -44,9 +46,7 @@ export function ProfessorMariContextControl({
 }: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const [mobile, setMobile] = useState(
-    () => typeof window !== "undefined" && window.matchMedia("(max-width: 639px)").matches,
-  );
+  const mobile = useMatchMedia(NARROW_PHONE_QUERY);
   const [position, setPosition] = useState<PanelPosition | null>(null);
   const panelMounted = mobile || position !== null;
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -66,14 +66,6 @@ export function ProfessorMariContextControl({
   const showCapability = Boolean(context && (context.query || context.field || context.error || context.action));
   const relatedCount = context?.relatedResources?.length ?? 0;
   const contextFacets = professorMariContextFacets(context);
-
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 639px)");
-    const update = () => setMobile(query.matches);
-    update();
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
 
   useLayoutEffect(() => {
     if (!open || mobile) return;
@@ -99,19 +91,11 @@ export function ProfessorMariContextControl({
   useEffect(() => {
     if (!open) return;
     const trigger = buttonRef.current;
+    const doc = trigger?.ownerDocument ?? document;
     // The desktop panel only mounts once `position` is measured, so focus after that.
     const panel = panelRef.current;
-    if (panel && !panel.contains(document.activeElement)) panel.focus();
-    const handlePointerDown = (event: PointerEvent) => {
-      if (!(event.target instanceof Node)) return;
-      if (buttonRef.current?.contains(event.target) || panelRef.current?.contains(event.target)) return;
-      setOpen(false);
-    };
+    if (panel && !panel.contains(doc.activeElement)) panel.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        return;
-      }
       if (event.key !== "Tab" || !panelRef.current) return;
       const focusable = Array.from(
         panelRef.current.querySelectorAll<HTMLElement>(
@@ -124,23 +108,23 @@ export function ProfessorMariContextControl({
       }
       const first = focusable[0]!;
       const last = focusable[focusable.length - 1]!;
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) {
+      if (event.shiftKey && (doc.activeElement === first || doc.activeElement === panelRef.current)) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (!event.shiftKey && doc.activeElement === last) {
         event.preventDefault();
         first.focus();
       }
     };
-    document.addEventListener("pointerdown", handlePointerDown, true);
-    document.addEventListener("keydown", handleKeyDown);
+    doc.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.removeEventListener("pointerdown", handlePointerDown, true);
-      document.removeEventListener("keydown", handleKeyDown);
+      doc.removeEventListener("keydown", handleKeyDown);
       if (restoreTriggerFocusRef.current) trigger?.focus();
       restoreTriggerFocusRef.current = true;
     };
   }, [open, panelMounted]);
+
+  useDismiss(panelRef, open && panelMounted, () => setOpen(false), { openerRef: buttonRef });
 
   const totalCount = professorMariContextCount(attachedContextCount, context);
   const panel = (
@@ -154,10 +138,10 @@ export function ProfessorMariContextControl({
         aria-labelledby={titleId}
         tabIndex={-1}
         className={cn(
-          "fixed z-[calc(var(--mari-layer-omnibar)+2)] flex max-h-[min(28rem,80vh)] flex-col overflow-hidden border border-[var(--border)] bg-[var(--card)] text-left shadow-2xl outline-none",
+          "mari-menu fixed z-[calc(var(--mari-layer-omnibar)+2)] flex max-h-[min(28rem,80vh)] flex-col overflow-hidden text-left outline-none",
           mobile
-            ? "inset-x-2 bottom-[calc(var(--mari-safe-area-inset-bottom,env(safe-area-inset-bottom))+0.5rem)] rounded-xl"
-            : "w-[min(20rem,calc(100vw-1rem))] rounded-lg",
+            ? "inset-x-2 bottom-[calc(var(--mari-safe-area-inset-bottom,env(safe-area-inset-bottom))+0.5rem)]"
+            : "w-[min(20rem,calc(100vw-1rem))]",
         )}
         style={!mobile && position ? position : undefined}
       >
@@ -169,7 +153,7 @@ export function ProfessorMariContextControl({
           <button
             type="button"
             onClick={() => setOpen(false)}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] transition-colors hover:bg-foreground/[0.06] hover:text-[var(--foreground)]"
             aria-label={t("navigation.common.close")}
           >
             <X size="0.875rem" />
@@ -256,7 +240,7 @@ export function ProfessorMariContextControl({
               setOpen(false);
               onViewAttachedContext();
             }}
-            className="mt-2 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--foreground)] transition-colors hover:bg-[var(--accent)]"
+            className="mt-2 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--foreground)] transition-colors hover:bg-foreground/[0.06]"
           >
             <FileText size="0.8125rem" className="shrink-0 text-[var(--muted-foreground)]" />
             <span className="min-w-0 flex-1">{t("ui.chat.homeprofessormarichat.contextControlViewDetails")}</span>
@@ -316,7 +300,7 @@ export function ProfessorMariContextControl({
         {totalCount > 0 && <span className="mari-chrome-muted-badge px-1.5 py-0.5 text-[0.56rem]">{totalCount}</span>}
         {context && <span className="sr-only">{t("ui.chat.homeprofessormarichat.contextControlFocused")}</span>}
       </button>
-      {open && panelMounted && createPortal(panel, document.body)}
+      {open && panelMounted && createPortal(panel, buttonRef.current?.ownerDocument.body ?? document.body)}
     </>
   );
 }

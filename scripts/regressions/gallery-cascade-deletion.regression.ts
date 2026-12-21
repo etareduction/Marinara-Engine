@@ -16,6 +16,7 @@ import { createCharacterGalleryStorage } from "../../packages/server/src/service
 import { createGalleryStorage } from "../../packages/server/src/services/storage/gallery.storage.js";
 import { createPersonaGalleryStorage } from "../../packages/server/src/services/storage/persona-gallery.storage.js";
 import { parseImageGenerationUserSettings } from "../../packages/server/src/services/image/image-generation-settings.js";
+import { insertPersonaRows } from "./fixtures/persona-card-rows.js";
 
 const storageRoot = mkdtempSync(join(tmpdir(), "marinara-gallery-cascade-storage-"));
 const galleryRoot = mkdtempSync(join(tmpdir(), "marinara-gallery-cascade-files-"));
@@ -40,6 +41,20 @@ const sourceMetadata = {
 
 const db = await createFileNativeDB();
 try {
+  // Persona galleries share `character_images` since storage format 12 (#10015); the persona cards tell them apart.
+  const plantedAt = "2026-01-01T00:00:00.000Z";
+  await insertPersonaRows(
+    db,
+    ["persona-1", "persona-2", "legacy-persona"].map((id) => ({
+      id,
+      data: JSON.stringify({ name: id }),
+      comment: "",
+      avatarPath: null,
+      embedding: null,
+      createdAt: plantedAt,
+      updatedAt: plantedAt,
+    })),
+  );
   const chatGallery = createGalleryStorage(db);
   const characterGallery = createCharacterGalleryStorage(db);
   const personaGallery = createPersonaGalleryStorage(db);
@@ -262,6 +277,24 @@ try {
   assert.equal(await unlinkGalleryFileIfUnreferenced({ db, filePath: finalReferencePath, galleryRoot }), true);
   assert.equal(existsSync(finalReferenceFile), false, "the final metadata release must remove the physical file");
 
+  const branchImage = await chatGallery.create({
+    chatId: "branch-chat",
+    filePath: sourceRelativePath.replace(/\//g, "\\"),
+    ...sourceMetadata,
+  });
+  assert.ok(branchImage);
+  await deleteChatGalleryImageEverywhere({ db, image: branchImage, galleryRoot });
+  assert.ok(
+    await characterGallery.getById(legacyCharacter.id),
+    "deleting a branch must retain the source's legacy character copy",
+  );
+  assert.ok(
+    await personaGallery.getById(legacyPersona.id),
+    "deleting a branch must retain the source's legacy persona copy",
+  );
+  assert.ok(await chatGallery.getById(source.id));
+  assert.ok(existsSync(sourceFile));
+
   const deletion = await deleteChatGalleryImageEverywhere({ db, image: source, galleryRoot });
   assert.deepEqual(deletion, {
     characterCopiesRemoved: 4,
@@ -297,6 +330,26 @@ try {
     true,
     "an unsafe stored path must never delete a file outside the gallery root",
   );
+  const duplicateFilePath = "shared/same-version-bytes.png";
+  const duplicateFile = writeGalleryFile(duplicateFilePath, "same-version-bytes");
+  const firstVersion = (await chatGallery.create({
+    chatId: "duplicate-chat",
+    filePath: duplicateFilePath,
+    prompt: "first",
+  }))!;
+  const secondVersion = (await chatGallery.create({
+    chatId: "duplicate-chat",
+    filePath: duplicateFilePath,
+    prompt: "second",
+  }))!;
+  await deleteChatGalleryImageEverywhere({ db, image: firstVersion, galleryRoot });
+  assert.ok(
+    await chatGallery.getById(secondVersion.id),
+    "deleting one version cannot remove another row sharing its bytes",
+  );
+  assert.ok(existsSync(duplicateFile));
+  await deleteChatGalleryImageEverywhere({ db, image: secondVersion, galleryRoot });
+  assert.equal(existsSync(duplicateFile), false);
 } finally {
   await db._fileStore.close();
   if (previousStorageRoot === undefined) delete process.env.FILE_STORAGE_DIR;

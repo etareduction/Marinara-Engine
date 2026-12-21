@@ -1,10 +1,15 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { parseChatImageGenerationRecord } from "@marinara-engine/shared";
 import { logger } from "../../lib/logger.js";
 import { DATA_DIR } from "../../utils/data-dir.js";
+import { dataPath } from "../../platform/data-layout.js";
+import { openMediaStore } from "../../platform/media-store.js";
 import type { CreateCharacterImageInput } from "../storage/character-gallery.storage.js";
 import type { CreatePersonaImageInput } from "../storage/persona-gallery.storage.js";
-import { resolveStoredGalleryFile, withGalleryFileLifecycleLock } from "./gallery-file-lifecycle.js";
+import {
+  readStoredGalleryImageDimensions,
+  resolveStoredGalleryFile,
+  withGalleryFileLifecycleLock,
+} from "./gallery-file-lifecycle.js";
 
 type CharacterGalleryStore = {
   create(input: CreateCharacterImageInput): Promise<unknown>;
@@ -23,10 +28,11 @@ export type GeneratedImageEntityGalleryInput = {
   characterGallery: CharacterGalleryStore;
   personaGallery: PersonaGalleryStore;
   prompt: string;
+  generation?: unknown;
   provider: string;
   model: string;
-  width: number;
-  height: number;
+  width?: number;
+  height?: number;
   signal?: AbortSignal;
   /** Test-only filesystem override. */
   galleryRoot?: string;
@@ -50,25 +56,29 @@ export async function persistGeneratedImageToEntityGalleries(
 ): Promise<{ characterCount: number; personaCount: number }> {
   input.signal?.throwIfAborted();
   if (input.enabled === false) return { characterCount: 0, personaCount: 0 };
-  const galleryRoot = input.galleryRoot ?? join(DATA_DIR, "gallery");
+  const galleryRoot = input.galleryRoot ?? dataPath(DATA_DIR, "gallery");
   return withGalleryFileLifecycleLock(
     input.sourceFilePath,
     async () => {
       input.signal?.throwIfAborted();
       const sourceFile = resolveStoredGalleryFile(input.sourceFilePath, galleryRoot);
-      if (!sourceFile || !existsSync(sourceFile.absolutePath)) {
+      if (!sourceFile || !openMediaStore("gallery", galleryRoot).existsSync(sourceFile.path)) {
         logger.warn("[image-gallery] Generated source image is missing: %s", input.sourceFilePath);
         return { characterCount: 0, personaCount: 0 };
       }
 
+      const dimensions =
+        input.width !== undefined && input.height !== undefined
+          ? { width: input.width, height: input.height }
+          : await readStoredGalleryImageDimensions(sourceFile, galleryRoot);
       const metadata = {
         sourceChatImageId: input.sourceChatImageId ?? null,
         filePath: input.sourceFilePath,
         prompt: input.prompt,
+        generation: parseChatImageGenerationRecord(input.generation),
         provider: input.provider,
         model: input.model,
-        width: input.width,
-        height: input.height,
+        ...dimensions,
       };
 
       const persistOne = async (

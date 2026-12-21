@@ -1,13 +1,10 @@
 import { expect, test, type APIRequestContext, type BrowserContext, type Locator, type Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
-import { closeChatSettings, openChatSettings, openChatTool } from "./chat-settings-tools.js";
+import { closeChatSettings, drawerToggle, openChatSettings, openChatTool } from "./chat-settings-tools.js";
 import { clickTopbarPanel } from "./topbar-navigation.js";
 import { chooseOption } from "./select-field.js";
-import { seedUIState } from "./ui-state-fixture.js";
+import { syncUISettingsWithServer, prepareApp } from "./ui-state-fixture.js";
+import { createChat as createApiChat } from "./chat-fixture.js";
 
-const APP_VERSION = (
-  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }
-).version;
 const UI_SETTINGS_PATH = "/api/app-settings/ui";
 const CHAT_NAME_WINDOW = "drawer:chat-settings:chat-name";
 type Preset = "default" | "dottore" | "mari";
@@ -33,52 +30,20 @@ const PALETTES = {
   },
 } as const;
 
-async function createChat(request: APIRequestContext) {
-  const response = await request.post("/api/chats", {
-    data: { name: "Widget appearance proof", mode: "conversation", characterIds: [] },
+const createChat = (request: APIRequestContext) =>
+  createApiChat(request, {
+    name: "Widget appearance proof",
+    mode: "conversation",
+    metadata: { windowLayout: null, chatSettingsHintDismissed: true, enableAgents: false },
+    messages: [{ role: "assistant", content: "Arrange this chat however you like." }],
   });
-  expect(response.ok()).toBeTruthy();
-  const chat = (await response.json()) as { id: string };
-  expect(
-    (
-      await request.patch(`/api/chats/${chat.id}/metadata`, {
-        data: { windowLayout: null, chatSettingsHintDismissed: true, enableAgents: false },
-      })
-    ).ok(),
-  ).toBeTruthy();
-  expect(
-    (
-      await request.post(`/api/chats/${chat.id}/messages`, {
-        data: { role: "assistant", content: "Arrange this chat however you like." },
-      })
-    ).ok(),
-  ).toBeTruthy();
-  return chat;
-}
 
-async function prepare(target: Page | BrowserContext, chatId: string, theme: "dark" | "light") {
-  await seedUIState(
-    target,
-    {
-      hasCompletedOnboarding: true,
-      sidebarOpen: false,
-      rightPanelOpen: false,
-      chatSettingsMoveTipDismissed: true,
-      chatHelpSeenModes: ["conversation", "roleplay", "game"],
-      appAccentPulseMode: false,
-      appAccentRgbMode: false,
-      theme,
-    },
-    "if-missing",
-  );
-  await target.addInitScript(
-    ({ chatId, version }) => {
-      localStorage.setItem("marinara:whats-new:seen-version", version);
-      localStorage.setItem("marinara-active-chat-id", chatId);
-    },
-    { chatId, version: APP_VERSION },
-  );
-}
+const prepare = (target: Page | BrowserContext, chatId: string, theme: "dark" | "light") =>
+  prepareApp(target, {
+    chatId,
+    ui: { chatSettingsMoveTipDismissed: true, appAccentPulseMode: false, appAccentRgbMode: false, theme },
+    mode: "if-missing",
+  });
 
 async function readPreferences(page: Page) {
   return page.evaluate(async () => {
@@ -107,10 +72,8 @@ async function openAppearance(page: Page) {
   await closeChatSettings(page);
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Appearance", exact: true }).click();
-  await page
-    .getByRole("group", { name: "Appearance by chat mode", exact: true })
-    .getByRole("button", { name: "App", exact: true })
-    .click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
+
   const controls = page.locator("[data-chat-widget-style-controls]");
   await controls.scrollIntoViewIfNeeded();
   await expect(controls).toBeVisible();
@@ -164,7 +127,7 @@ async function openAppearance(page: Page) {
 }
 
 async function setChatStyleApplication(controls: Locator, role: keyof typeof APPLY_NONE, enabled: boolean) {
-  const label = `Apply preset ${role}`;
+  const label = `Use widget ${role} in chat`;
   const checkbox = controls.getByRole("switch", { name: label, exact: true });
   if ((await checkbox.isChecked()) !== enabled) await controls.getByText(label, { exact: true }).click();
   await expect(checkbox).toBeChecked({ checked: enabled });
@@ -354,25 +317,19 @@ async function exerciseColorControls(page: Page, preset: Preset, theme: "dark" |
   await expectGradientWidgets(page, settings, page.locator("[data-chat-settings-button]"));
   await expectButtonRing(page, page.locator("[data-chat-settings-button]"), preset);
   // A custom foreground/background pair must remain paired on native fields in either app theme.
-  const profile = settings.getByRole("combobox", { name: "Profile", exact: true });
-  await expect(profile).toHaveCSS(
+  // Profile is a picker button since #9246. Lorebook Token Budget is a native field with no text color of its own.
+  const lorebooks = settings.locator('[data-drawer="lorebooks"]');
+  if ((await drawerToggle(lorebooks).getAttribute("aria-expanded")) !== "true") await drawerToggle(lorebooks).click();
+  const field = lorebooks.locator('input[inputmode="numeric"]');
+  await expect(field).toHaveCSS(
     "background-image",
     await resolvedStyle(page, "background-image", GRADIENT_COLORS.background),
   );
-  await expect(profile).toHaveCSS("-webkit-text-fill-color", await resolvedStyle(page, "color", "#6c5ce7"));
-  await expect(profile).toHaveCSS("color", await resolvedStyle(page, "color", "#6c5ce7"));
+  await expect(field).toHaveCSS("-webkit-text-fill-color", await resolvedStyle(page, "color", "#6c5ce7"));
+  await expect(field).toHaveCSS("color", await resolvedStyle(page, "color", "#6c5ce7"));
   await expect(settings.locator(".mari-window__title-row > svg")).toHaveCSS(
     "color",
     await resolvedStyle(page, "color", "#ff6b6b"),
-  );
-  await expect(profile.locator("option:not(:checked)").first()).toHaveCSS(
-    "background-color",
-    await resolvedStyle(page, "background-color", "#667eea"),
-  );
-  const selectedOption = profile.locator("option:checked");
-  await expect(selectedOption).toHaveCSS(
-    "-webkit-text-fill-color",
-    await selectedOption.evaluate((element) => getComputedStyle(element).color),
   );
   expect(
     await settings
@@ -530,8 +487,10 @@ async function exerciseWindow(page: Page, desktop: boolean) {
 async function expectCompactFramedWidgets(page: Page, preset: "dottore" | "mari", theme: string) {
   const settings = await openChatSettings(page);
   const header = settings.locator(".mari-window__header");
-  const grip = settings.locator(".mari-window__resize-grip");
-  if (await grip.count()) {
+  // Every corner has a cue since #9837; the bottom-right one shows while the pointer is in the window.
+  const grip = settings.locator('.mari-window__resize-grip[data-corner="se"]');
+  if (await settings.locator(".mari-window__resize-grip").count()) {
+    await expect(grip).toHaveCount(1);
     await page.mouse.move(1, 1);
     await expect(grip).toHaveCSS(
       "color",
@@ -692,6 +651,8 @@ test("widget font, shape and color choices survive reload and a fresh browser, a
   const original = (await (await request.get(UI_SETTINGS_PATH)).json()) as { value: string | null };
   const chat = await createChat(request);
   const freshContext = await browser.newContext({ viewport: page.viewportSize()! });
+  await syncUISettingsWithServer(page);
+  await syncUISettingsWithServer(freshContext);
   const readSaved = async () => {
     const saved = (await (await request.get(UI_SETTINGS_PATH)).json()) as { value: string | null };
     return JSON.parse(saved.value || "{}") as Record<string, unknown>;
@@ -708,7 +669,7 @@ test("widget font, shape and color choices survive reload and a fresh browser, a
     const preset = await measureWidgets(page);
     let controls = await openAppearance(page);
     for (const role of ["font", "shape", "colors"] as const) {
-      await expect(controls.getByRole("switch", { name: `Apply preset ${role}`, exact: true })).not.toBeChecked();
+      await expect(controls.getByRole("switch", { name: `Use widget ${role} in chat`, exact: true })).not.toBeChecked();
     }
     await setChatStyleApplication(controls, "font", true);
     await expect.poll(async () => (await readPreferences(page)).apply).toEqual({ ...APPLY_NONE, font: true });
@@ -1025,6 +986,7 @@ for (const [preset, theme] of [
         frame: await surfaceAppearance(swipeFrame),
         arrow: await surfaceAppearance(swipeArrow),
         font: await swipeInput.evaluate((node) => getComputedStyle(node).fontFamily),
+        edge: await swipeFrame.evaluate((node) => getComputedStyle(node).borderTopColor),
       };
       const send = page.locator(".mari-chat-send-btn").first();
       const sendFill = await send.evaluate((node) => getComputedStyle(node).backgroundColor);
@@ -1072,6 +1034,10 @@ for (const [preset, theme] of [
         else expect(shaped.radius).not.toBe(old.radius);
       }
       if (preset === "dottore") {
+        // The cut-corner layer draws the capsule's edge, which stays as unseen as its own border.
+        await expect
+          .poll(() => swipeFrame.evaluate((node) => getComputedStyle(node, "::after").borderTopColor))
+          .toBe(originalSwipe.edge);
         expect(await send.evaluate((node) => getComputedStyle(node, "::after").backgroundColor)).toBe(sendFill);
         const frame = (element: Locator) =>
           element.evaluate((node) => getComputedStyle(node, "::before").backgroundColor);
@@ -1145,9 +1111,7 @@ for (const [preset, theme] of [
         .locator('[data-component="RightPanel"]')
         .getByRole("button", { name: "Close panel", exact: true })
         .click();
-      await expect(
-        page.locator('[data-component="RightPanelDesktopSlot"], [data-component="RightPanelMobile"]'),
-      ).toBeHidden();
+      await expect(page.locator('[data-component="SidebarSlot"], [data-component="RightPanelMobile"]')).toBeHidden();
       for (const chat of fixture.chats) {
         await showStyleScope(page, chat);
         if (chat.view === "visual-novel" || (chat.mode === "game" && info.project.name === "desktop-chromium")) {
@@ -1218,7 +1182,11 @@ for (const [preset, theme] of [
             const pager = page.locator(`[data-chat-mode="${chat.mode}"] .mari-message-swipes`).first();
             await expect(pager.locator("input")).toHaveCSS("font-family", /serif/);
             await expect(pager.locator("input")).toHaveCSS("-webkit-text-fill-color", "rgb(108, 92, 231)");
-            await expect(pager.locator(":scope > span.tabular-nums")).toHaveCSS("background-image", textGradient);
+            // The total sits inside the number capsule since #9304.
+            await expect(pager.locator(".mari-swipe-input > label.tabular-nums")).toHaveCSS(
+              "background-image",
+              textGradient,
+            );
             for (const control of [pager.locator(".mari-swipe-input"), pager.getByRole("button").first()]) {
               const painted = await surfaceAppearance(control);
               expect(painted.clip).toContain("polygon");
@@ -1294,6 +1262,8 @@ test("movable button pixel size is independent, stays reachable and restores the
   const fixture = await createStyleScopes(request);
   const game = fixture.chats.find((chat) => chat.mode === "game")!;
   const freshContext = await browser.newContext({ viewport: page.viewportSize()! });
+  await syncUISettingsWithServer(page);
+  await syncUISettingsWithServer(freshContext);
   const settingsButton = page.locator("[data-chat-settings-button]");
   const readSize = async () => {
     const saved = (await (await request.get(UI_SETTINGS_PATH)).json()) as { value: string | null };
@@ -1301,9 +1271,7 @@ test("movable button pixel size is independent, stays reachable and restores the
   };
   const closeAppearance = async () => {
     await page.getByRole("button", { name: "Close panel", exact: true }).click();
-    await expect(
-      page.locator('[data-component="RightPanelDesktopSlot"], [data-component="RightPanelMobile"]'),
-    ).toBeHidden();
+    await expect(page.locator('[data-component="SidebarSlot"], [data-component="RightPanelMobile"]')).toBeHidden();
   };
   const assertReachable = async () => {
     await expect
@@ -1343,6 +1311,11 @@ test("movable button pixel size is independent, stays reachable and restores the
     await expect.poll(async () => (await readPreferences(page)).ready).toBe(true);
     await closeChatSettings(page);
     await expect(settingsButton).toBeVisible();
+    // Until its messages settle, the game shows the composer under "Send an action to begin the scene.", then hides it
+    // while it narrates the last turn. Measure once that turn is on screen.
+    await expect(
+      page.locator('[data-component="GameNarration.ActivePanel"]').getByText(SCOPE_MESSAGE, { exact: true }),
+    ).toBeVisible();
     await expect(page.locator("textarea[data-chat-composer]")).toBeVisible();
     await assertReachable();
     const baseline = await settingsButton.boundingBox();

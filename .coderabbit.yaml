@@ -8,13 +8,16 @@ reviews:
   high_level_summary: true
   poem: false
   review_status: false
+  # CodeRabbit reviews each ready pull request into staging, then each push to it. Dottore reviews in its place while
+  # it is rate limited (.github/workflows/coderabbit-review-gate.yml). CodeRabbit also reviews every pull request into
+  # the default branch, so that workflow adds `@coderabbitai ignore` to their descriptions.
   auto_review:
-    enabled: false
+    enabled: true
     drafts: false
     auto_incremental_review: true
     auto_pause_after_reviewed_commits: 0
     base_branches:
-      - "staging"
+      - "^staging$"
   path_instructions:
     - path: "packages/client/src/**"
       instructions: |
@@ -37,7 +40,7 @@ reviews:
         - Routes that change data keep the same admin-secret and remote-access protection as neighbouring routes.
         - Any fetch of a user- or card-supplied URL needs SSRF protection: http/https only, private, loopback and link-local addresses blocked, every redirect re-checked, size and time limits.
         - A change to the on-disk storage layout must bump STORAGE_VERSION in packages/server/src/db/file-backed-store.ts and the root storage-format.json together.
-    - path: "packages/server/src/{services/prompt/**,routes/generate/**,routes/generate.routes.ts}"
+    - path: "packages/server/src/{services/prompt/**,services/generation/run-generation.ts,routes/generate/**,routes/generate.routes.ts}"
       instructions: |
         Prompt assembly is core. Ask for a regression in scripts/regressions/ for behaviour changes, and check every chat mode (Conversation, Roleplay, Game) and group mode (merged and individual responders). {{char}} inside earlier history messages intentionally resolves to that message's author.
     - path: "scripts/regressions/**"

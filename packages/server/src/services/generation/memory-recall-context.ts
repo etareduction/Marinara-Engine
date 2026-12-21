@@ -6,6 +6,7 @@ import { insertAfterHistory } from "../lorebook/prompt-injector.js";
 import { chunkCoversSentMessage, recallMemories } from "../memory-recall.js";
 import type { MemoryRecallEmbeddingSource, RecalledMemory } from "../memory-recall.js";
 import { wrapContent } from "../prompt/format-engine.js";
+import { fillMemoryRecallSlot, stripMemoryRecallSlot } from "../prompt/memory-recall-slot.js";
 import { sanitizePromptLeaf } from "../prompt/prompt-escaping.js";
 import { memoryRecallBudgetTokens, packRecalledMemories } from "./memory-recall-pack.js";
 
@@ -60,8 +61,13 @@ function measureSentHistory<T extends MemoryRecallWindowMessage>(
   block: string,
 ): { droppedHistory: number; sentTimes: string[] } {
   const history = window.prompt.filter((message) => message.contextKind === "history");
-  const probe = [...window.prompt];
-  insertAfterHistory(probe, { role: "system", content: block, contextKind: "injection" } as T);
+  // Where the request will put it: in a preset's Memory Recall marker, else right after the history. Without a block
+  // the marker is measured as the request would send it without memories: gone.
+  let probe = window.prompt.map((message) => ({ ...message }));
+  if (!block) probe = stripMemoryRecallSlot(probe);
+  else if (!fillMemoryRecallSlot(probe, block)) {
+    insertAfterHistory(probe, { role: "system", content: block, contextKind: "injection" } as T);
+  }
   const keptHistory = window.fit(probe).filter((message) => message.contextKind === "history").length;
   const droppedHistory = Math.max(0, history.length - keptHistory);
   const sentTimes = history.slice(droppedHistory).flatMap((message) => {
@@ -115,15 +121,19 @@ export async function injectMemoryRecallContext<T extends MemoryRecallWindowMess
     const lastUserMsg = [...currentInputMessages].reverse().find((message) => message.role === "user");
     if (!lastUserMsg?.content?.trim()) return [];
 
-    // Memories take room, so measure the history that still fits once a full block is in. The messages that make
-    // way for it can then be recalled too.
+    // While the whole chat fits, only imported memories can be recalled: measure the prompt as it is first, so room
+    // reserved for memories never makes this chat's own messages eligible. Once history is trimmed anyway, memories
+    // take room, so measure the history that still fits with a full block in; the messages that make way for it can
+    // then be recalled too.
     const budgetTokens = memoryRecallBudgetTokens(contextLimit);
-    const reservedWindow = promptWindow
-      ? measureSentHistory(
-          promptWindow,
-          buildMemoryRecallBlock([sliceTextToTokenBudget("x".repeat(budgetTokens * 8), budgetTokens)], wrapFormat),
-        )
-      : null;
+    const unreservedWindow = promptWindow ? measureSentHistory(promptWindow, "") : null;
+    const reservedWindow =
+      promptWindow && unreservedWindow && unreservedWindow.droppedHistory > 0
+        ? measureSentHistory(
+            promptWindow,
+            buildMemoryRecallBlock([sliceTextToTokenBudget("x".repeat(budgetTokens * 8), budgetTokens)], wrapFormat),
+          )
+        : unreservedWindow;
 
     const recalled = await recallMemories(db, lastUserMsg.content, [chatId], {
       embeddingSource,
@@ -155,8 +165,12 @@ export async function injectMemoryRecallContext<T extends MemoryRecallWindowMess
       // history now covers. Each pass only removes memories, so the block shrinks until nothing changes.
       for (;;) {
         const settled = measureSentHistory(promptWindow, memoriesBlock);
+        // A chunk stays only if neither the prompt as it is nor the prompt with memories sends any of its messages.
         const kept = selected.filter(
-          ({ memory }) => memory.imported || !chunkCoversSentMessage(memory, settled.sentTimes),
+          ({ memory }) =>
+            memory.imported ||
+            (!chunkCoversSentMessage(memory, settled.sentTimes) &&
+              !(unreservedWindow?.droppedHistory === 0 && chunkCoversSentMessage(memory, unreservedWindow.sentTimes))),
         );
         if (kept.length === selected.length) {
           droppedHistory = settled.droppedHistory;
@@ -186,7 +200,11 @@ export async function injectMemoryRecallContext<T extends MemoryRecallWindowMess
       const leftOut = removeOldestHistory(promptWindow.prompt, droppedHistory);
       if (leftOut.length > 0) promptWindow.onHistoryLeftOut?.(leftOut);
     }
-    insertAfterHistory(messages, { role: "system", content: memoriesBlock, contextKind: "injection" });
+    // A preset's Memory Recall marker decides where memories go. Without one they go right after the chat history:
+    // they change every turn, so everything before them stays cacheable.
+    if (!fillMemoryRecallSlot(messages, memoriesBlock)) {
+      insertAfterHistory(messages, { role: "system", content: memoriesBlock, contextKind: "injection" });
+    }
     return selected.map(({ line }) => line);
   } catch (err) {
     logger.error(err, "[memory-recall] Recall failed, skipping");

@@ -14,7 +14,7 @@ process.env.DATA_DIR = directory;
 process.env.GROK_HOME = join(directory, "grok-home");
 process.env.MARINARA_ENV_FILE = join(directory, ".env");
 process.env.LOG_LEVEL = "silent";
-const { GrokSubscriptionProvider, parseGrokCliStreamingResult } =
+const { GrokSubscriptionProvider, parseGrokCliJsonResult, parseGrokCliStreamingResult } =
   await import("../../../packages/server/src/services/llm/providers/grok-subscription.provider.js");
 const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
 
@@ -107,6 +107,18 @@ try {
   assert.equal(parseGrokCliStreamingResult("A plain reply."), null, "plain text is not a streamed result");
   assert.deepEqual(parseGrokCliStreamingResult(streamed([{ type: "text", data: "No usage" }])), { text: "No usage" });
 
+  // The one-shot JSON envelope (`--output-format json`) gives the same buckets.
+  assert.deepEqual(parseGrokCliJsonResult(JSON.stringify(measured)), parseGrokCliStreamingResult(measuredStream()));
+  assert.equal(parseGrokCliJsonResult("A plain reply."), null, "plain text is not a JSON result");
+  assert.deepEqual(parseGrokCliJsonResult('{"text":"No usage","stopReason":"end_turn","sessionId":"s"}'), {
+    text: "No usage",
+  });
+  assert.equal(
+    parseGrokCliJsonResult('Here is the object: {"text":"Hello","language":"en"}'),
+    null,
+    "a plain reply holding a JSON object with a text field is not the CLI's envelope",
+  );
+
   stdout = measuredStream();
   const result = await generate();
   assert.equal(result.content, "Rule 9 names district 9.");
@@ -159,6 +171,12 @@ try {
   assert.equal(fields.agents_md, "false", "no AGENTS.md files");
   assert.equal(fields.userMessageTemplate, '""', "no workspace details or account rules before the transcript");
   assert.match(body.trim(), /^You are Marinara Engine's one-shot chat completion backend\./);
+
+  // A CLI that prints the one-shot JSON envelope instead still reports its usage.
+  stdout = JSON.stringify(measured);
+  const envelope = await generate();
+  assert.equal(envelope.content, "Rule 9 names district 9.");
+  assert.equal(envelope.usage?.cachedPromptTokens, 12160);
 
   // A CLI that prints plain text still answers, with estimated usage.
   stdout = "A plain reply.";

@@ -1,9 +1,10 @@
-// Slice 61 (R2): a trimmed or cut-off reply gets a quiet line ("… · Check") that opens the reply
+// A trimmed or cut-off reply gets a quiet line ("… · Check") that opens the reply
 // checkup, links to the exact setting, and leads the Peek header. Facts are seeded, no model runs.
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { mkdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { seedUIState } from "./ui-state-fixture.js";
+import { settled } from "./settle.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const shots = fileURLToPath(new URL("../.tmp/omnibar-ux/round9/slice-61/", import.meta.url));
@@ -24,6 +25,7 @@ async function seedChat(
   name: string,
   mode: "roleplay" | "conversation",
   generationInfo: Record<string, unknown>,
+  cachedPrompt = [{ role: "system", content: "Tell the story." }],
 ) {
   const chat = await (await request.post("/api/chats", { data: { name, mode, characterIds: [] } })).json();
   await request.post(`/api/chats/${chat.id}/messages`, { data: { role: "user", content: "Tell me the story." } });
@@ -32,7 +34,7 @@ async function seedChat(
       data: {
         role: "assistant",
         content: "Once upon a time the castle stood on the hill, and the",
-        extra: { cachedPrompt: [{ role: "system", content: "Tell the story." }] },
+        extra: { cachedPrompt },
       },
     })
   ).json();
@@ -70,16 +72,27 @@ test("a trimmed reply shows how many older messages were not sent, and Peek lead
   page,
   request,
 }, info) => {
-  const chat = await seedChat(request, "Checkup trimmed", "roleplay", {
-    maxContext: 8192,
-    contextFit: fit({ trimmed: true, droppedHistory: 42, tokensBefore: 9100, tokensAfter: 6900 }),
-  });
+  // A long prompt fills the viewer, so on a phone its header rows stack under the top bar.
+  const longPrompt = Array.from({ length: 40 }, (_, i) => ({
+    role: i % 2 ? "user" : "assistant",
+    content: `Message ${i}\n`.repeat(30),
+  }));
+  const chat = await seedChat(
+    request,
+    "Checkup trimmed",
+    "roleplay",
+    {
+      maxContext: 8192,
+      contextFit: fit({ trimmed: true, droppedHistory: 42, tokensBefore: 9100, tokensAfter: 6900 }),
+    },
+    longPrompt,
+  );
   try {
     await open(page, chat.id);
     const line = page.locator("[data-reply-checkup]");
     await expect(line).toContainText("42 older messages not sent");
     await line.getByRole("button", { name: "Check", exact: true }).click();
-    // F11: slice 62d's v5 panel shows the finding as a title + why row, not the Peek's full sentence.
+    // The v5 panel shows the finding as a title + why row, not the Peek's full sentence.
     await expect(line).toContainText("42 older messages not sent");
     await expect(line).toContainText("Needed 9,100 tokens, budget 7,000");
     await page.screenshot({ path: `${shots}${info.project.name}-trimmed.png` });
@@ -88,8 +101,25 @@ test("a trimmed reply shows how many older messages were not sent, and Peek lead
     const header = page.locator("[data-peek-checkup]");
     await expect(header).toContainText("Reply checkup");
     await expect(header).toContainText("42 older messages were not sent.");
-    await page.waitForTimeout(400); // the modal fades in; the screenshot is proof for a reviewer
+    // The modal fades in; the screenshot is proof for a reviewer.
+    await settled(header);
     await page.screenshot({ path: `${shots}${info.project.name}-trimmed-peek.png` });
+
+    if (info.project.name.includes("mobile")) {
+      // On a phone, the toast from Copy shows below the viewer's whole header, the checkup row's links included.
+      await page.getByRole("button", { name: "Copy assembled prompt", exact: true }).click();
+      const toast = page.locator("[data-sonner-toast]").first();
+      await expect(toast).toHaveAttribute("data-mounted", "true");
+      const box = await toast.evaluate(async (element) => {
+        await Promise.all(element.getAnimations().map((animation) => animation.finished.catch(() => undefined)));
+        return element.getBoundingClientRect().toJSON() as DOMRect;
+      });
+      const row = await header.evaluate((element) => element.getBoundingClientRect().toJSON() as DOMRect);
+      expect(
+        box.top >= row.bottom || box.bottom <= row.top,
+        `the toast (${box.top}-${box.bottom}) clears the checkup row (${row.top}-${row.bottom})`,
+      ).toBe(true);
+    }
   } finally {
     await request.delete(`/api/chats/${chat.id}?force=true`);
   }
@@ -127,7 +157,7 @@ test("a cut-off reply says so, links to Max output tokens, and the omnibar Fix r
     } else {
       await line.getByRole("button", { name: "Check", exact: true }).click();
     }
-    // F11: slice 62d's v5 panel shows the finding as a title + why row, not the Peek's full sentence.
+    // The v5 panel shows the finding as a title + why row, not the Peek's full sentence.
     await expect(line).toContainText("Cut off at 512 tokens");
     await expect(line).toContainText("Stopped mid-sentence");
     await page.screenshot({ path: `${shots}${info.project.name}-cut-off.png` });

@@ -26,7 +26,6 @@ import {
   RefObject,
   Dispatch,
   SetStateAction,
-  ChangeEvent,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -38,9 +37,11 @@ import { MariWorkspaceContextItem } from "../../../hooks/use-mari-workspace-cont
 import { ProfessorMariContextFacet } from "../../../lib/professor-mari-presentation";
 import { RESULT_TYPE_ICONS, resourceResultType } from "../../../lib/command-icons";
 import {
-  activeToken,
+  type activeToken,
   composerKeyAction,
   pastedFiles,
+  showsReferenceGuess,
+  unlinkedActiveToken,
   type ComposerMark,
   type ComposerPickerAction,
 } from "../../../lib/composer-triggers";
@@ -64,23 +65,22 @@ import {
   ProfessorMariAttachment,
   ProfessorMariConnectionOption,
   ProfessorMariRecovery,
-  PROFESSOR_MARI_ATTACHMENT_ACCEPT,
   MARI_PERMISSIONS_MODE_ICONS,
   MARI_PERMISSIONS_MODE_FACT_KEYS,
 } from "./mari-chat-helpers";
 import { MariReferencePicker, type MariReferencePickerProps } from "./MariReferencePicker";
 import { MariRuntimeRecovery } from "./MariRuntimeRecovery";
 import { CompactMarkdown, ProfessorMariAttachmentPreviews } from "./MariReplyContent";
+import { useDismiss } from "../../../hooks/use-dismiss";
 import { useInDialogFocusScope } from "../../../hooks/use-in-dialog-focus-scope";
 
-/** R11 (composer v5): her composer dock: the question strip, context chips, the field, attach, connection and mode menus, and Send/Stop. */
+/** Composer v5: her composer dock: the question strip, context chips, the field, attach, connection and mode menus, and Send/Stop. */
 type MariComposerProps = {
   workspaceStatus: MariWorkspaceStatus | null;
   refreshWorkspaceStatus: () => Promise<MariWorkspaceStatus>;
-  acceptDraftCompletion: () => void;
   attachComposerDock: (dock: HTMLFormElement | null) => (() => void) | undefined;
   attachedContext: MariWorkspaceContextItem[] | undefined;
-  attachmentInputRef: RefObject<HTMLInputElement | null>;
+  openAttachmentPicker: () => void;
   attachments: ProfessorMariAttachment[];
   canSubmitMessage: boolean;
   chipRowChips: MariSuggestionChip[];
@@ -92,8 +92,10 @@ type MariComposerProps = {
   connectionOptions: ProfessorMariConnectionOption[];
   draft: string;
   draftSuffix: string;
-  effectiveConnection: ProfessorMariConnectionOption;
-  effectiveConnectionId: string;
+  /** Where the guessed fragment starts in the draft: a guess shows only when it continues the live `@` token. */
+  draftSuffixStart?: number;
+  effectiveConnection: ProfessorMariConnectionOption | null;
+  effectiveConnectionId: string | null;
   enterToSend: boolean;
   floatingTextareaRef: RefObject<HTMLTextAreaElement | null>;
   handleAttachmentUpload: (files: FileList | readonly File[] | null) => Promise<void>;
@@ -151,7 +153,7 @@ type MariComposerProps = {
   pickerOpen?: boolean;
   onPickerAction?: (action: ComposerPickerAction) => void;
   onActiveTokenChange?: (token: ReturnType<typeof activeToken>) => void;
-  /** The commands the `/` picker and the paperclip menu offer, how to run one, and the counts shown beside some. */
+  /** The commands the `/` picker and the plus menu offer, how to run one, and the counts shown beside some. */
   availableCommands?: readonly MariCommandId[];
   onCommand?: (id: MariCommandId) => void;
   commandCounts?: Partial<Record<MariCommandId, number>>;
@@ -163,8 +165,6 @@ type MariComposerProps = {
     activeOptionId?: string;
     canDrillIn: boolean;
     canDrillOut: boolean;
-    /** A name just completed with Tab ends the draft: Tab again links it. */
-    canLinkCompletion?: boolean;
     /** Where the caret goes after a pick; `n` makes the same position a new request. */
     caretRequest: { pos: number; n: number } | null;
     references: readonly MariComposerReference[];
@@ -172,21 +172,12 @@ type MariComposerProps = {
   };
 };
 
-/** The link hint names the input the device has: Tab, a tap, or both. */
-function linkHintKey() {
-  if (window.matchMedia("(pointer: coarse)").matches) return "mari.composerReferences.linkHintTouch";
-  // A touch laptop reports a fine pointer but can still be tapped, so it gets both words.
-  if (window.matchMedia("(any-pointer: coarse)").matches) return "mari.composerReferences.linkHintHybrid";
-  return "mari.composerReferences.linkHint";
-}
-
 export function MariComposer({
   workspaceStatus,
   refreshWorkspaceStatus,
-  acceptDraftCompletion,
   attachComposerDock,
   attachedContext,
-  attachmentInputRef,
+  openAttachmentPicker,
   attachments,
   canSubmitMessage,
   chipRowChips,
@@ -198,6 +189,7 @@ export function MariComposer({
   connectionOptions,
   draft,
   draftSuffix,
+  draftSuffixStart = -1,
   referenceMarks = [],
   effectiveConnection,
   effectiveConnectionId,
@@ -268,17 +260,16 @@ export function MariComposer({
     () => setSendMenuOpen(false),
     sendMenuVisible,
   );
-  useEffect(() => {
-    if (!sendMenuVisible) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!sendMenuRef.current?.contains(event.target as Node)) setSendMenuOpen(false);
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [sendMenuVisible]);
+  useDismiss(sendMenuRef, sendMenuVisible, () => setSendMenuOpen(false));
   // Where the caret sits in the draft, so a live `@` / `/` token can be found.
   const [caret, setCaret] = useState(draft.length);
-  const liveToken = activeToken(draft, Math.min(caret, draft.length));
+  // An `@` already linked to a reference ends at its name: words typed after it (`@Alice and then`) are
+  // prose, not more of the name, so they get no picker, highlight or guess. Inside the name it stays editable.
+  const { token: liveToken, linked: liveTokenLinked } = unlinkedActiveToken(
+    draft,
+    Math.min(caret, draft.length),
+    referenceMarks,
+  );
   const liveTokenKey = liveToken ? `${liveToken.trigger}:${liveToken.start}:${liveToken.end}:${liveToken.query}` : "";
   // Report only when the token itself changes; the ref keeps the latest callback without re-firing on each render.
   const tokenChangeRef = useRef(onActiveTokenChange);
@@ -297,7 +288,7 @@ export function MariComposer({
     textarea.setSelectionRange(caretRequest.pos, caretRequest.pos);
     setCaret(caretRequest.pos);
   }, [caretRequest, floatingTextareaRef]);
-  // The paperclip's "Link with @" types the trigger at the caret, which opens the picker.
+  // The plus menu's "Link with @" types the trigger at the caret, which opens the picker.
   const [atRequest, setAtRequest] = useState<{ pos: number; n: number } | null>(null);
   const linkWithAt = () => {
     const at = Math.min(caret, draft.length);
@@ -313,13 +304,13 @@ export function MariComposer({
     textarea.setSelectionRange(atRequest.pos, atRequest.pos);
     setCaret(atRequest.pos);
   }, [atRequest, floatingTextareaRef]);
-  // The ghost may sit in an `@` token that ends the draft (a Tab there links it); the open picker replaces it.
+  // Names are only guessed inside an `@` token that ends the draft (a Tab there links it), never in plain
+  // sentences, where a guess after two letters reads as autocorrect. The guess must continue the whole
+  // token from its `@`, not a later word in it (`@Alice and ha` guesses nothing), and a linked name gets
+  // none. The open picker replaces it.
   const ghostInToken = liveToken?.trigger === "@" && liveToken.end === draft.length;
-  const ghostAvailable = Boolean(draftSuffix) && (!liveToken || ghostInToken);
-  // A completed name ends the draft and a second Tab would link it: say so where the ghost was, and let a
-  // tap link it, since touch screens have no Tab.
-  const linkHint = Boolean(referenceUi?.canLinkCompletion) && !ghostAvailable && !pickerOpen;
-  const linkHintText = linkHint ? t(linkHintKey()) : "";
+  const ghostAvailable =
+    Boolean(draftSuffix) && showsReferenceGuess(draft, liveToken, liveTokenLinked, draftSuffixStart);
   const ActivePermissionsModeIcon = MARI_PERMISSIONS_MODE_ICONS[permissionsMode];
   // The connection menu is the chat's quick switch: the list, with the chosen Connection's models beside it.
   const setFeatureModels = useSetFeatureModels();
@@ -340,7 +331,7 @@ export function MariComposer({
     handleConnectionChange(connectionId);
     setFeatureModels.mutate({ mariConnectionId: connectionId });
   };
-  // R11 (composer v5): one-line facts; the full description stays in the row's tooltip and in Settings.
+  // Composer v5: one-line facts; the full description stays in the row's tooltip and in Settings.
   const renderPermissionsModeRow = ({
     key,
     Icon,
@@ -434,6 +425,7 @@ export function MariComposer({
   };
   const connectionBody = (
     <ConnectionSwitcherBody
+      rememberAs="mari"
       current={effectiveConnectionId ? { connectionId: effectiveConnectionId } : null}
       onApply={applyMariPick}
       onDone={() => {
@@ -508,24 +500,13 @@ export function MariComposer({
           <div className="mari-workspace-answer-strip">
             <MariSuggestionChips
               chips={chipRowChips}
-              // N4 covers the next-step cards; the starter and plan/approval chips still draft.
+              // This covers the next-step cards; the starter and plan/approval chips still draft.
               onSelect={(chip) => handleSuggestionSelect(chip, true)}
               disabled={isBusy}
             />
           </div>
         </div>
       ) : null}
-      <input
-        ref={attachmentInputRef}
-        type="file"
-        accept={PROFESSOR_MARI_ATTACHMENT_ACCEPT}
-        multiple
-        className="hidden"
-        onChange={(event: ChangeEvent<HTMLInputElement>) => {
-          void handleAttachmentUpload(event.target.files);
-          event.target.value = "";
-        }}
-      />
       <MariPendingQueue
         messages={pendingMessages}
         running={workspaceTimelineActive}
@@ -533,7 +514,7 @@ export function MariComposer({
         onSend={onSendHeldMessage}
         onSendNow={onSendPendingNow}
       />
-      {/* R11 (composer v5): Mari's own shell, not the regular chat input's: neutral at rest, a primary
+      {/* Composer v5: Mari's own shell, not the regular chat input's: neutral at rest, a primary
                               ring only on focus, quiet controls and one neutral filled Send. */}
       <div ref={composerBoxRef} className="mari-workspace-composer outline-none" tabIndex={-1}>
         {pickerOpen && referenceUi?.picker ? <MariReferencePicker {...referenceUi.picker} /> : null}
@@ -596,8 +577,7 @@ export function MariComposer({
         <div className="relative flex min-w-0 flex-1 basis-full">
           <InlineDraftOverlay
             value={draft}
-            suffix={linkHintText || (ghostAvailable && !pickerOpen ? draftSuffix : "")}
-            hint={linkHint}
+            suffix={ghostAvailable && !pickerOpen ? draftSuffix : ""}
             marks={[
               ...referenceMarks,
               ...(liveToken ? [{ start: liveToken.start, end: liveToken.end, tone: "pending" as const }] : []),
@@ -606,7 +586,7 @@ export function MariComposer({
             scrollLeft={composerScroll.left}
             scrollTop={composerScroll.top}
             className="mari-workspace-composer__text"
-            onAccept={ghostInToken || linkHint ? () => onPickerAction?.("ghost-link") : acceptDraftCompletion}
+            onAccept={() => onPickerAction?.("ghost-link")}
           />
           <textarea
             ref={floatingTextareaRef}
@@ -637,19 +617,20 @@ export function MariComposer({
                 shiftKey: event.shiftKey,
                 metaKey: event.metaKey,
                 ctrlKey: event.ctrlKey,
-                isComposing: event.nativeEvent.isComposing,
+                // Safari confirms an IME candidate with an Enter whose isComposing is already false (keyCode 229).
+                isComposing: event.nativeEvent.isComposing || event.keyCode === 229,
                 pickerOpen,
                 hasGhost: ghostAvailable,
                 inReferenceToken: ghostInToken,
                 canDrillIn: referenceUi?.canDrillIn,
                 canDrillOut: referenceUi?.canDrillOut,
-                canLinkCompletion: referenceUi?.canLinkCompletion,
                 enterToSend,
               });
               if (action === "none") return;
               event.preventDefault();
-              if (action === "ghost-accept") acceptDraftCompletion();
-              else if (action === "send") void handleSubmit();
+              // The ghost only shows inside an `@` token, where a Tab links (never plain completion).
+              if (action === "ghost-accept") return;
+              if (action === "send") void handleSubmit();
               else if (action === "queue") void handleSubmit(undefined, undefined, undefined, true);
               else {
                 // In companion mode the first Escape closes only the picker, not the omnibar behind it.
@@ -657,8 +638,6 @@ export function MariComposer({
                 onPickerAction?.(action);
               }
             }}
-            // The overlay is hidden from screen readers, so the field itself carries the hint.
-            aria-description={linkHintText || undefined}
             aria-controls={pickerOpen ? referenceUi?.picker?.id : undefined}
             aria-activedescendant={pickerOpen ? referenceUi?.activeOptionId : undefined}
             rows={1}
@@ -670,7 +649,7 @@ export function MariComposer({
         <div className="mari-composer-toolbar">
           <div className="mari-workspace-composer__attach mari-composer-menu">
             <MariAttachButton
-              onAttachFiles={() => attachmentInputRef.current?.click()}
+              onAttachFiles={openAttachmentPicker}
               onAddChatHistory={() => void handleOpenHistoryPicker()}
               onViewContext={() => void handleOpenContextViewer()}
               onLinkWithAt={linkWithAt}
@@ -724,7 +703,7 @@ export function MariComposer({
                     connectionButtonRef.current?.focus();
                   }}
                   title={t("connections.picker.modelFor", { job: t("connections.picker.jobMari") })}
-                  opaque
+                  menu
                   panelClassName="max-sm:h-[calc(100dvh-1.5rem)]"
                   contentClassName="flex flex-col overflow-hidden !p-0"
                 >
@@ -739,7 +718,7 @@ export function MariComposer({
               ) : (
                 <div
                   ref={connectionMenuRef}
-                  className="mari-composer-menu__popover mari-connection-picker"
+                  className="mari-menu mari-composer-menu__popover mari-connection-picker"
                   onKeyDown={connectionMenuKeyDown}
                 >
                   {connectionBody}
@@ -770,7 +749,7 @@ export function MariComposer({
             {permissionsMenuOpen ? (
               <div
                 ref={permissionsMenuRef}
-                className="mari-composer-menu__popover"
+                className="mari-menu mari-composer-menu__popover"
                 onKeyDown={onPermissionsMenuKeyDown}
               >
                 {permissionsModeOptions}
@@ -804,7 +783,11 @@ export function MariComposer({
               <ArrowUp size="1rem" strokeWidth={2.25} aria-hidden="true" />
             </button>
             {sendMenuVisible ? (
-              <div ref={sendMenuPopoverRef} onKeyDown={handleSendMenuKeyDown} className="mari-composer-menu__popover">
+              <div
+                ref={sendMenuPopoverRef}
+                onKeyDown={handleSendMenuKeyDown}
+                className="mari-menu mari-composer-menu__popover"
+              >
                 <MariRow
                   slot={<ArrowUp aria-hidden="true" />}
                   title={t("mari.queue.sendNow")}

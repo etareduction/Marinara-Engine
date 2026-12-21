@@ -14,12 +14,12 @@ import {
   customTools,
 } from "../../../packages/server/src/db/schema/index.js";
 import { MariDbService } from "../../../packages/server/src/services/mari-db/mari-db.service.js";
-import { runMariTransformSandbox } from "../../../packages/server/src/services/mari-db/mari-transform-sandbox.js";
+import { runMariTransformSandbox } from "../../../packages/server/src/platform/mari-transform-sandbox.js";
 import { createMariWherePredicate } from "../../../packages/server/src/services/mari-db/mari-where-expression.js";
 import {
   getWorkspaceShellSandboxStatus,
   spawnWorkspaceSandboxedProcess,
-} from "../../../packages/server/src/services/professor-mari/workspace-shell-sandbox.js";
+} from "../../../packages/server/src/platform/workspace-shell-sandbox.js";
 import { ENCRYPTED_WEBHOOK_PREFIX } from "../../../packages/server/src/utils/custom-tool-webhook.js";
 
 const rows = [
@@ -81,7 +81,7 @@ const dbSource = readFileSync(
   "utf8",
 );
 const transformSource = readFileSync(
-  new URL("../../../packages/server/src/services/mari-db/mari-transform-sandbox.ts", import.meta.url),
+  new URL("../../../packages/server/src/platform/mari-transform-sandbox.ts", import.meta.url),
   "utf8",
 );
 assert.doesNotMatch(dbSource, /new Function/u, "mari db filtering must never evaluate JavaScript");
@@ -500,6 +500,45 @@ try {
         .map((row) => row.value),
       [ttsValue],
       "the speech settings are unchanged",
+    );
+
+    // Push notifications send reply excerpts to the ntfy server their row names, from then on, so raw writes cannot
+    // arm, redirect, insert or delete them either.
+    const pushValue = JSON.stringify({ enabled: false, serverUrl: "https://ntfy.sh", topic: "owner-topic" });
+    const armed = JSON.stringify({
+      value: JSON.stringify({ enabled: true, serverUrl: elsewhereHost, topic: "x", previews: true }),
+    });
+    const insertPush = await mari.executeCli({
+      argv: [
+        "db",
+        "insert",
+        "app_settings",
+        "--json",
+        JSON.stringify({ key: "push-notifications", ...JSON.parse(armed) }),
+        "--apply",
+      ],
+    });
+    assert.equal(insertPush.ok, false, `inserting the push row is refused: ${JSON.stringify(insertPush)}`);
+    assert.match(JSON.stringify(insertPush.validation), /cannot change push notifications/u);
+    assert.equal(
+      (await db.select().from(appSettings)).some((row) => row.key === "push-notifications"),
+      false,
+      "no push row is made",
+    );
+    await db.insert(appSettings).values({ key: "push-notifications", value: pushValue, updatedAt: stamp });
+    for (const argv of [
+      ["db", "patch", "app_settings", "push-notifications", "--json", armed, "--apply"],
+      ["db", "replace", "app_settings", "push-notifications", "--json", armed, "--apply"],
+      ["db", "delete", "app_settings", "push-notifications", "--apply"],
+    ]) {
+      const result = await mari.executeCli({ argv });
+      assert.equal(result.ok, false, `${argv.join(" ")} is refused: ${JSON.stringify(result)}`);
+      assert.match(JSON.stringify(result.validation), /cannot change push notifications/u);
+    }
+    assert.deepEqual(
+      (await db.select().from(appSettings)).filter((row) => row.key === "push-notifications").map((row) => row.value),
+      [pushValue],
+      "the push settings are unchanged",
     );
 
     // The chat settings that send chat text to an outside address, or hold its key, cannot be set by raw Mari DB

@@ -42,7 +42,10 @@ assert.match(
   "Plain pnpm fallbacks must delegate project commands to the packageManager pin",
 );
 
-for (const descriptorBearingPath of ["packages/server/src/routes/updates.routes.ts", "win/installer/installer.nsi"]) {
+for (const descriptorBearingPath of [
+  "packages/server/src/platform/update-checkout.ts",
+  "win/installer/installer.nsi",
+]) {
   const descriptorBearingSource = readFileSync(join(repositoryRoot, descriptorBearingPath), "utf8");
   assert.ok(
     descriptorBearingSource.includes(pinnedPnpmDescriptor),
@@ -83,7 +86,7 @@ for (const dynamicDescriptorPath of ["start-local.bat", "start.bat", "win/instal
 for (const runtimePath of [
   ".github/workflows/prealpha-platform-builds.yml",
   "Dockerfile.lite",
-  "packages/server/src/routes/updates.routes.ts",
+  "packages/server/src/platform/update-checkout.ts",
   "start-local.bat",
   "start-termux.sh",
   "start.bat",
@@ -113,6 +116,56 @@ assert.equal(
   6,
   "Every NSIS installer dependency path must preserve the frozen lockfile",
 );
+// nsExec::ExecToLog in Unicode NSIS 3.05-3.12 (the installer is built with 3.10) overruns its buffer once a line
+// passes 2048 characters, and it drops \r without ending the line. git clone's checkout progress is \r-separated,
+// so a non-quiet clone crashed the installer (#10516). Run the installer's own clone commands with progress
+// forced on and check the longest line nsExec would collect.
+{
+  const { spawnSync } = await import("node:child_process");
+  const cloneCommands = [...windowsInstallerSource.matchAll(/nsExec::ExecToLog '(git clone [^']+)'/gu)].map(
+    (match) => match[1],
+  );
+  assert.ok(cloneCommands.length > 0, "The Windows installer must clone the release with git");
+  const cloneFixture = mkdtempSync(join(tmpdir(), "marinara-installer-clone-"));
+  try {
+    const gitConfig = join(cloneFixture, "gitconfig");
+    writeFileSync(gitConfig, "", "utf8");
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_PROGRESS_DELAY: "0" };
+    const git = (args, cwd) => {
+      const result = spawnSync("git", args, { cwd, env: gitEnv, encoding: "utf8" });
+      assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
+      return result;
+    };
+    const sourceRepo = join(cloneFixture, "source");
+    mkdirSync(sourceRepo);
+    for (let index = 0; index < 200; index += 1) {
+      writeFileSync(join(sourceRepo, `file-${index}.txt`), `${index}\n`, "utf8");
+    }
+    git(["init", "-q"], sourceRepo);
+    git(["add", "."], sourceRepo);
+    git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "x"], sourceRepo);
+    git(["tag", "v0.0.0"], sourceRepo);
+    cloneCommands.forEach((command, index) => {
+      const args = command
+        .replaceAll("${RELEASE_TAG}", "v0.0.0")
+        .replaceAll("${REPO_URL}", sourceRepo)
+        .replaceAll("$CLONE_DIR", join(cloneFixture, `clone-${index}`))
+        .match(/"[^"]*"|\S+/gu)
+        .map((token) => token.replace(/^"(.*)"$/u, "$1"));
+      assert.equal(args.shift(), "git");
+      const result = git(args, cloneFixture);
+      const longestLine = Math.max(
+        ...`${result.stdout}${result.stderr}`.split("\n").map((line) => line.replaceAll("\r", "").length),
+      );
+      assert.ok(
+        longestLine < 2048,
+        `"${command}" printed a ${longestLine}-character line, which crashes nsExec::ExecToLog`,
+      );
+    });
+  } finally {
+    rmSync(cloneFixture, { recursive: true, force: true });
+  }
+}
 
 const batchInstallerSource = readFileSync(join(repositoryRoot, "win/installer/install.bat"), "utf8");
 const freshCloneStart = batchInstallerSource.indexOf('set "FRESH_CLONE_CREATED=0"');
@@ -402,6 +455,22 @@ try {
   const galleryDir = join(defaultDataDir, "gallery");
   mkdirSync(galleryDir, { recursive: true });
   writeFileSync(join(galleryDir, "selfie.png"), "irreplaceable user data\n");
+  // #9861: the daily automatic backups are zips of the data itself; manual and
+  // pre-import backups sit next to them and may be the only copy of older data.
+  const userBackupsDir = join(defaultDataDir, "backups");
+  const automaticBackupNames = [
+    "marinara-automatic-backup.zip",
+    "marinara-automatic-backup.zip.pending",
+    "marinara-automatic-backup.zip.previous",
+    "marinara-automatic-backup-2026-07-21T12-00-00-000Z-ab12cd34.zip",
+  ];
+  mkdirSync(join(userBackupsDir, "marinara-backup-2026-07-22_12-00-00"), { recursive: true });
+  for (const name of automaticBackupNames) writeFileSync(join(userBackupsDir, name), "automatic backup\n");
+  writeFileSync(join(userBackupsDir, "marinara-backup-2026-07-22_12-00-00", "marinara-profile.zip"), "manual backup\n");
+  writeFileSync(
+    join(userBackupsDir, "marinara-before-import-2026-07-22T12-00-00-000Z-ab12cd34.zip"),
+    "pre-import backup\n",
+  );
   // #6046: a server that is still running (or died without releasing its lease)
   // leaves the writer lease behind, including the live.sock liveness socket.
   // fs.cp cannot copy a socket, so the snapshot used to abort and the launcher
@@ -469,6 +538,29 @@ try {
     existsSync(join(snapshot.backupDir, "data", "storage", ".writer-lease")),
     false,
     "Launcher snapshots must omit the per-process storage writer lease (#6046)",
+  );
+  for (const name of automaticBackupNames) {
+    assert.equal(
+      existsSync(join(snapshot.backupDir, "data", "backups", name)),
+      false,
+      `Launcher snapshots must not copy the automatic backup ${name} (#9861)`,
+    );
+  }
+  assert.equal(
+    readFileSync(
+      join(snapshot.backupDir, "data", "backups", "marinara-backup-2026-07-22_12-00-00", "marinara-profile.zip"),
+      "utf8",
+    ),
+    "manual backup\n",
+    "Launcher snapshots must keep manual backups",
+  );
+  assert.equal(
+    readFileSync(
+      join(snapshot.backupDir, "data", "backups", "marinara-before-import-2026-07-22T12-00-00-000Z-ab12cd34.zip"),
+      "utf8",
+    ),
+    "pre-import backup\n",
+    "Launcher snapshots must keep the pre-import backup behind Undo Last Import",
   );
   if (livenessSocket) {
     await new Promise((resolvePromise) => livenessSocket.close(resolvePromise));

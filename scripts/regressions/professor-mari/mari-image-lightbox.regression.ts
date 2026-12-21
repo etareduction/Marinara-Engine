@@ -4,18 +4,12 @@
 // asset, so a later "assign that one" means the picture the user sees.
 import assert from "node:assert/strict";
 import { promises as dns } from "node:dns";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { mock } from "node:test";
+import { startFakeProvider } from "../fixtures/fake-provider.js";
+import { makeTempStore } from "../fixtures/temp-store.js";
 
-const root = mkdtempSync(join(tmpdir(), "marinara-mari-image-lightbox-"));
-const originalEnv = { DATA_DIR: process.env.DATA_DIR, FILE_STORAGE_DIR: process.env.FILE_STORAGE_DIR };
-process.env.DATA_DIR = root;
-process.env.FILE_STORAGE_DIR = join(root, "storage");
+const store = makeTempStore("mari-image-lightbox");
 process.env.LOG_LEVEL = "silent";
 
 const PNG = Buffer.from(
@@ -24,18 +18,20 @@ const PNG = Buffer.from(
 );
 
 // A local AUTOMATIC1111 stand-in that records what Marinara sent it.
-const sent: Array<{ url: string; prompt?: string; negative_prompt?: string; width?: number; height?: number }> = [];
-const imageServer = createServer((request, response) => {
-  let body = "";
-  request.on("data", (chunk) => (body += chunk));
-  request.on("end", () => {
-    if (body) sent.push({ url: request.url ?? "", ...(JSON.parse(body) as object) });
-    response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ images: [PNG.toString("base64")] }));
-  });
+const sent: Array<{
+  url: string;
+  prompt?: string;
+  negative_prompt?: string;
+  width?: number;
+  height?: number;
+  init_images?: string[];
+}> = [];
+const imageServer = await startFakeProvider((request, response, body) => {
+  if (body) sent.push({ url: request.url ?? "", ...(JSON.parse(body) as object) });
+  response.setHeader("content-type", "application/json");
+  response.end(JSON.stringify({ images: [PNG.toString("base64")] }));
 });
-await new Promise<void>((resolve) => imageServer.listen(0, "127.0.0.1", resolve));
-const imageBaseUrl = `http://127.0.0.1:${(imageServer.address() as AddressInfo).port}`;
+const imageBaseUrl = imageServer.origin;
 
 const requireServer = createRequire(new URL("../../../packages/server/package.json", import.meta.url));
 const Fastify = requireServer("fastify");
@@ -108,6 +104,7 @@ try {
   const recordBody = record.json() as { asset: Asset; regenerable: boolean };
   assert.equal(recordBody.asset.url, original.url);
   assert.equal(recordBody.asset.prompt, "a quiet library at night");
+  assert.deepEqual([recordBody.asset.width, recordBody.asset.height], [1, 1], "the manifest reports output pixels");
   assert.equal(recordBody.regenerable, true, "a generated image can be regenerated");
   assert.equal(
     (await app.inject("/api/gallery/mari-images/assets/not-an-asset")).statusCode,
@@ -152,8 +149,8 @@ try {
   };
   assert.equal(sent.at(-1)?.prompt, "a quiet library at night, candles", "the edited prompt is sent as written");
   assert.equal(sent.at(-1)?.negative_prompt, "text, blurry");
-  assert.equal(sent.at(-1)?.width, 832, "the saved width is reused");
-  assert.equal(sent.at(-1)?.height, 512, "the saved height is reused");
+  assert.equal(sent.at(-1)?.width, 832, "regeneration reuses the request width");
+  assert.equal(sent.at(-1)?.height, 512, "regeneration reuses the request height");
   assert.notEqual(result.asset.id, original.id, "a new asset");
   assert.equal(result.asset.kind, "background");
   assert.equal(result.asset.connectionId, connection.id);
@@ -250,6 +247,41 @@ try {
   for (const label of ["data-url", "base64", "C:\\Users\\me\\cat.png", "/etc/passwd", "gallery:no-file", "", null])
     assert.equal(mariSourceReference(label), null, `${label} is not re-readable`);
 
+  // Without native character prompts they are added to the end of her prompt, as for the Illustrator.
+  sent.length = 0;
+  await images(
+    "generate",
+    "--prompt",
+    "two friends in a park",
+    "--character-prompts",
+    JSON.stringify([
+      { name: "Ann", prompt: "red coat" },
+      { name: "Ben", prompt: "green hat" },
+    ]),
+  );
+  assert.equal(sent.at(-1)?.prompt, "two friends in a park\n\nAnn: red coat\n\nBen: green hat");
+  // Every caption dropped: the result still says so.
+  const allDroppedRun = await mari.executeCli({
+    argv: [
+      "images",
+      "generate",
+      "--prompt",
+      "a friend in a park",
+      "--character-prompts",
+      JSON.stringify([{ name: "Ann", prompt: "" }]),
+    ],
+    sessionId: "mari-image-lightbox",
+  });
+  assert.equal(allDroppedRun.ok, true, JSON.stringify(allDroppedRun));
+  const allDropped = allDroppedRun.output as { characterPrompts?: { dropped?: number; droppedNote?: string } };
+  assert.equal(allDropped.characterPrompts?.dropped, 1, "a dropped caption is reported even when none are left");
+  assert.match(String(allDropped.characterPrompts?.droppedNote), /dropped/);
+  const badJson = await mari.executeCli({
+    argv: ["images", "generate", "--prompt", "x", "--character-prompts", "[{name:"],
+    sessionId: "mari-image-lightbox",
+  });
+  assert.equal(badJson.ok, false, "unparsable character prompts are refused before any image is made");
+
   // 7. Native NovelAI img2img, infill, seed recovery and 400 validations on Mari preview assets.
   const sharp = await getSharp();
   assert.ok(sharp);
@@ -306,11 +338,27 @@ try {
     const loadedSeed = (naiRecordRes.json() as { asset: Asset & { seed?: number } }).asset.seed;
     assert.equal(typeof loadedSeed, "number", "GET /mari-images/assets/:assetId exposes asset seed");
 
-    // 400 validation errors: non-NovelAI connection, stray mask, non-NovelAI reuseSeed, and missing mask on infill.
+    // A1111 now admits source-canvas edits; unsupported providers still fail before any request.
+    const unsupportedConnection = (await createConnectionsStorage(db).create(
+      createConnectionSchema.parse({
+        name: "Unsupported canvas editor",
+        provider: "image_generation",
+        imageService: "openai",
+        baseUrl: imageBaseUrl,
+      }),
+    ))!;
     assert.equal(
-      (await refuse({ prompt: "edit", editMode: "img2img", connectionId: connection.id }, naiOriginal.id)).statusCode,
+      (await refuse({ prompt: "edit", editMode: "img2img", connectionId: unsupportedConnection.id }, naiOriginal.id))
+        .statusCode,
       400,
     );
+    const sdEdit = await refuse({ prompt: "edit", editMode: "img2img", connectionId: connection.id }, naiOriginal.id);
+    assert.equal(sdEdit.statusCode, 200, sdEdit.body);
+    assert.ok(sent.at(-1)?.url.endsWith("/img2img"));
+    const sdSource = sent.at(-1)?.init_images?.[0];
+    assert.ok(sdSource);
+    const sdPixels = await sharp(Buffer.from(sdSource, "base64")).raw().toBuffer();
+    assert.ok(sdPixels.equals(await sharp(naiCanvas).raw().toBuffer()), "A1111 receives the Mari source canvas");
     assert.equal((await refuse({ prompt: "inpaint", editMode: "infill" }, naiOriginal.id)).statusCode, 400);
     assert.equal(
       (
@@ -364,6 +412,127 @@ try {
     assert.equal(plainAsset.operation, "generate");
     assert.equal(plainAsset.sourceImage, null);
     assert.equal(mariNaiRequests[3]?.action, "generate");
+
+    // 8. NovelAI character prompts: she sends one prompt per character, as the Illustrator does, and the size she
+    // asks for beats "Choose resolution from character count" (on by default).
+    const cli = async (...args: string[]) => {
+      const result = await mari.executeCli({ argv: ["images", ...args], sessionId: "mari-image-lightbox" });
+      assert.equal(result.ok, true, `mari images ${args.join(" ")}\n${JSON.stringify(result)}`);
+      return result.output as Record<string, unknown> & { asset: Asset & { characterPrompts?: unknown[] } };
+    };
+    const listed = await cli("connections");
+    const naiListed = (listed.connections as Array<Record<string, unknown>>).find((c) => c.id === novelAiConn.id);
+    assert.deepEqual(naiListed?.characterPrompts, { native: true, maxEntries: 22 }, "V5 takes 22 character prompts");
+    const a1111Listed = (listed.connections as Array<Record<string, unknown>>).find((c) => c.id === connection.id);
+    assert.equal(a1111Listed?.characterPrompts, undefined, "A1111 has no native character prompts");
+    const rules = listed.characterPromptRules as string[];
+    assert.ok(
+      rules.some((line) => line.includes("--character-prompts")),
+      "the rules name her flag",
+    );
+    assert.ok(
+      rules.some((line) => line.includes("source#hug")),
+      "the Illustrator's NovelAI rules are passed on",
+    );
+
+    const pair = JSON.stringify([
+      {
+        name: "Mari",
+        prompt: "girl, brown hair, glasses",
+        negativePrompt: "blonde hair",
+        position: { x: 0.3, y: 0.5 },
+      },
+      { name: "Dottore", prompt: "boy, blue hair, mask", negativePrompt: "" },
+      { name: "Mari", prompt: "girl, duplicate" },
+    ]);
+    const captioned = await cli(
+      "generate",
+      "--connection",
+      novelAiConn.id,
+      "--width",
+      "832",
+      "--height",
+      "1216",
+      "--prompt",
+      "1girl, 1boy, cafe, sitting together",
+      "--character-prompts",
+      pair,
+    );
+    const captionedRequest = mariNaiRequests.at(-1)!.parameters as {
+      width: number;
+      height: number;
+      v4_prompt: { caption: { char_captions: Array<{ char_caption: string; centers: unknown[] }> } };
+      v4_negative_prompt: { caption: { char_captions: Array<{ char_caption: string }> } };
+    };
+    assert.deepEqual(
+      captionedRequest.v4_prompt.caption.char_captions.map((entry) => entry.char_caption),
+      ["girl, brown hair, glasses", "boy, blue hair, mask"],
+      "one native caption per character; the repeated name is dropped",
+    );
+    assert.equal(captionedRequest.v4_negative_prompt.caption.char_captions[0]?.char_caption, "blonde hair");
+    assert.deepEqual(captionedRequest.v4_prompt.caption.char_captions[0]?.centers, [{ x: 0.3, y: 0.5 }]);
+    assert.equal(captionedRequest.width, 832, "her --width is kept over the character-count resolution");
+    assert.equal(captionedRequest.height, 1216, "her --height is kept over the character-count resolution");
+    assert.equal(captioned.sizeNote, undefined);
+    assert.equal((captioned.characterPrompts as { count: number; dropped: number }).count, 2);
+    assert.equal((captioned.characterPrompts as { dropped: number }).dropped, 1);
+    assert.equal(captioned.asset.characterPrompts?.length, 2, "the asset keeps her character prompts");
+
+    // Without a size, the setting picks one and the result says so; no captions for a pair shows her the rules.
+    const uncaptioned = await cli("generate", "--connection", novelAiConn.id, "--prompt", "2girls, beach");
+    const uncaptionedRequest = mariNaiRequests.at(-1)!.parameters as { width: number; height: number };
+    assert.deepEqual([uncaptionedRequest.width, uncaptionedRequest.height], [1024, 1024]);
+    assert.match(String(uncaptioned.sizeNote), /Choose resolution from character count/);
+    assert.ok((uncaptioned.characterPrompts as { rules: string[] }).rules.length > 0);
+
+    // The lightbox reruns her character prompts, and can change them.
+    const captionedRegen = await refuse({ prompt: "1girl, 1boy, cafe, night" }, captioned.asset.id);
+    assert.equal(captionedRegen.statusCode, 200, captionedRegen.body);
+    const regenRequest = mariNaiRequests.at(-1)!.parameters as typeof captionedRequest;
+    assert.equal(regenRequest.v4_prompt.caption.char_captions.length, 2, "Regenerate keeps her character prompts");
+    assert.equal(regenRequest.width, 832, "Regenerate keeps the saved size");
+    const editedCaptions = await refuse(
+      {
+        prompt: "1girl, 1boy, cafe, night",
+        characterPrompts: [{ name: "Mari", prompt: "girl, red scarf" }],
+      },
+      captioned.asset.id,
+    );
+    assert.equal(editedCaptions.statusCode, 200, editedCaptions.body);
+    assert.deepEqual(
+      (mariNaiRequests.at(-1)!.parameters as typeof captionedRequest).v4_prompt.caption.char_captions.map(
+        (entry) => entry.char_caption,
+      ),
+      ["girl, red scarf"],
+    );
+    // The lightbox's list goes through the same sanitizer: a repeated name doesn't push out a later character.
+    const repeated = await refuse(
+      {
+        prompt: "1girl, 1boy, cafe, night",
+        characterPrompts: [
+          { name: "Mari", prompt: "girl, red scarf" },
+          { name: "Mari", prompt: "girl, duplicate" },
+          { name: "Dottore", prompt: "boy, mask" },
+        ],
+      },
+      captioned.asset.id,
+    );
+    assert.equal(repeated.statusCode, 200, repeated.body);
+    assert.deepEqual(
+      (mariNaiRequests.at(-1)!.parameters as typeof captionedRequest).v4_prompt.caption.char_captions.map(
+        (entry) => entry.char_caption,
+      ),
+      ["girl, red scarf", "boy, mask"],
+    );
+    assert.equal(
+      (repeated.json() as { asset: { characterPrompts?: unknown[] } }).asset.characterPrompts?.length,
+      2,
+      "the saved asset keeps the list that was sent",
+    );
+    const record = (await app.inject(`/api/gallery/mari-images/assets/${captioned.asset.id}`)).json() as {
+      asset: { characterPrompts?: unknown[] };
+    };
+    assert.equal(record.asset.characterPrompts?.length, 2, "the record route returns them to the lightbox");
   } finally {
     fetchMock.mock.restore();
     dnsMock.mock.restore();
@@ -373,10 +542,6 @@ try {
 } finally {
   await app.close();
   await db._fileStore?.close?.();
-  imageServer.close();
-  for (const [key, value] of Object.entries(originalEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  rmSync(root, { recursive: true, force: true });
+  await imageServer.close();
+  await store.remove();
 }

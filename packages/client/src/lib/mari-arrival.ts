@@ -1,6 +1,6 @@
-// M9: Mari arrives with context. What the empty Mari pane says before anything
+// Mari arrives with context. What the empty Mari pane says before anything
 // is sent: one line about where you are, the things in it, and 2-4 cards. Built
-// on the client from data the omnibar already has; no model call (R22). The
+// on the client from data the omnibar already has; no model call. The
 // input types carry names, counts and times only, never message text, so
 // nothing here can show (or later send) what a chat says.
 import type { AddJob } from "./add-connection";
@@ -10,18 +10,19 @@ import type { MariReferencedResource } from "./mari-referenced-resources";
 import type { OmnibarTranslate } from "./omnibar-entity-rows";
 import type { OmnibarContext } from "./omnibar-search";
 import { formatRelativeContact } from "./relative-time";
+import { formatNumber } from "./format";
 
 /** Two actions only the omnibar can run: back to its search on settings, and K5's Undo. */
 export type MariArrivalAction =
   MariSuggestionAction | { kind: "find-setting" } | { kind: "undo-setting" } | { kind: "add-connection"; job: AddJob };
 export type MariArrivalCard = Omit<MariSuggestionChip, "action"> & {
   action?: MariArrivalAction;
-  /** N6 (R22): picking this card is the deliberate "fix" act, so only its send carries the live error text. */
+  /** Picking this card is the deliberate "fix" act, so only its send carries the live error text. */
   fix?: true;
 };
 
 /**
- * R7: the context a Mari thread belongs to. The key is `chat:<id>` from inside a chat, the open
+ * The context a Mari thread belongs to. The key is `chat:<id>` from inside a chat, the open
  * editor's own result id (`character:<id>`, `lorebook:<id>`, `agent:<type>`, ...) from an editor, or
  * "general" for Home and every other screen. The label is the name the arrival already shows.
  */
@@ -46,6 +47,8 @@ export interface MariThread {
   contextLabel?: string;
   lastMessageAt: number | null;
   createdAt: number;
+  /** The thread she showed last (the server's active one). */
+  active?: boolean;
 }
 
 export function readMariThread(chat: {
@@ -58,22 +61,24 @@ export function readMariThread(chat: {
   const key = typeof metadata.mariContextKey === "string" && metadata.mariContextKey ? metadata.mariContextKey : null;
   const label =
     typeof metadata.mariContextLabel === "string" && metadata.mariContextLabel ? metadata.mariContextLabel : undefined;
-  // Threads from before R7 carry no key: they are general.
+  // Older threads carry no key: they are general.
   return {
     id: chat.id,
     contextKey: key ?? MARI_GENERAL_CONTEXT,
     contextLabel: key ? label : undefined,
     lastMessageAt: Date.parse(chat.lastMessageAt ?? "") || null,
     createdAt: Date.parse(chat.createdAt ?? "") || 0,
+    active: metadata.professorMariActive === true && metadata.professorMariArchived !== true,
   };
 }
 
 export type MariThreadChoice =
-  /** The newest thread for this context (or the one the user chose to continue for it). */
+  /** The newest thread for this context (or the one the user chose to continue for it); from a screen without a
+   *  subject of its own, the thread she showed last. */
   | { kind: "continue"; chatId: string }
   /**
-   * No thread for this context: continue her most recent conversation and offer "New about <context>"
-   * there. R13: silently starting an empty thread read as "she forgot everything".
+   * No thread for this context: continue the thread you were last in (else her most recent conversation) and offer "New about <context>"
+   * there. Silently starting an empty thread read as "she forgot everything".
    */
   | { kind: "ask"; recentChatId: string }
   /** No conversation with her yet at all: start one. */
@@ -97,13 +102,22 @@ export function chooseMariThread({
         !best || (thread.lastMessageAt ?? thread.createdAt) > (best.lastMessageAt ?? best.createdAt) ? thread : best,
       null,
     );
+  const recent = newest(threads.filter((thread) => thread.lastMessageAt !== null));
+  // Home and every other screen without a subject of its own: the thread you were last in, whatever it is about.
+  // Picking the newest "general" one instead opened an older thread whenever the latest began in an editor or chat.
+  if (contextKey === MARI_GENERAL_CONTEXT) {
+    const current = threads.find((thread) => thread.active) ?? recent;
+    if (current) return { kind: "continue", chatId: current.id };
+  }
   const match = newest(threads.filter((thread) => thread.contextKey === contextKey));
   if (match) return { kind: "continue", chatId: match.id };
-  const recent = newest(threads.filter((thread) => thread.lastMessageAt !== null));
-  return recent ? { kind: "ask", recentChatId: recent.id } : { kind: "new" };
+  // #9821: a screen with no thread of its own continues the thread you were last in too, when it has a conversation.
+  // The newest one by its last message moved you out of an older thread you had just opened from her Chats.
+  const current = threads.find((thread) => thread.active && thread.lastMessageAt !== null) ?? recent;
+  return current ? { kind: "ask", recentChatId: current.id } : { kind: "new" };
 }
 
-/** K1/L2: the "fix this" row a lastAppError points at: the connection, or the agent for a failed run. */
+/** The "fix this" row a lastAppError points at: the connection, or the agent for a failed run. */
 export function mariFixRowId(
   lastAppError: { retry?: { kind: "open-connection" | "open-agent"; id: string } } | null | undefined,
 ): string | null {
@@ -112,13 +126,13 @@ export function mariFixRowId(
 }
 
 /**
- * N6 (R22): the row Mari is handed when nothing was picked. It may be the same row the Fix door
+ * The row Mari is handed when nothing was picked. It may be the same row the Fix door
  * points at (a built-in agent's editor row shares its id with its Fix row) — that's fine, the row
  * still carries the right resource; only a deliberate pick of the Fix row attaches the error text
  * (see `buildAskContext`'s explicit `fix` flag at the call site). On an arrival, never the open
  * chat either (it is its own facet). Never a chat tool row (`chat-tool:…`, e.g. "Fix: Check the last
  * reply") either: it is an action, not a subject, and handing it over made Mari read any question
- * asked in that chat as a request to repair the last reply (slice 66).
+ * asked in that chat as a request to repair the last reply.
  */
 export function mariFallbackFocus<Row extends { id: string }>(
   rows: readonly Row[],
@@ -129,7 +143,7 @@ export function mariFallbackFocus<Row extends { id: string }>(
 }
 
 /**
- * N4: what a next-step card does. An action card acts at once; a Mari card sends its prompt at once,
+ * What a next-step card does. An action card acts at once; a Mari card sends its prompt at once,
  * or drafts it into the composer when Shift is held (desktop) or the card is long-pressed (touch).
  */
 export function mariCardIntent(
@@ -152,7 +166,7 @@ export interface MariArrival {
 export interface MariArrivalData {
   t: OmnibarTranslate;
   now: number;
-  /** L8: the game setup wizard is open; its step is a label only. */
+  /** The game setup wizard is open; its step is a label only. */
   gameSetupStep?: string | null;
   chat?: {
     name: string;
@@ -164,7 +178,7 @@ export interface MariArrivalData {
     lastReply?: { createdAt: string; finishReason?: string | null } | null;
     /** Messages after the newest summary; null when the chat has no summary yet. */
     messagesSinceSummary?: number | null;
-    /** From the cached K3 active-entries scan, when one is cached. */
+    /** From the cached active-entries scan, when one is cached. */
     activeEntries?: number | null;
   } | null;
   /** The last generation in this chat failed (K1's lastAppError "Generate reply"). */
@@ -180,7 +194,7 @@ export interface MariArrivalData {
   } | null;
   editor?: { name: string; field?: string | null } | null;
   settings?: { section: string; control?: string | null } | null;
-  /** K5: the last setting flipped from the omnibar, while its Undo is still possible. */
+  /** The last setting flipped from the omnibar, while its Undo is still possible. */
   undoLabel?: string | null;
 }
 
@@ -198,7 +212,7 @@ export function isMariReplyFailure(
 
 /**
  * 45b: what she looks down at during the pull, taken from her arrival on this screen, so the pull and
- * the pane agree on what there is to talk about. A name or a fixed phrase only (R22). Null: nothing to
+ * the pane agree on what there is to talk about. A name or a fixed phrase only. Null: nothing to
  * comment on (Home, or a screen without an arrival); the pull keeps its plain label.
  */
 export function mariPullAbout(
@@ -305,7 +319,7 @@ export function buildMariArrival(context: OmnibarContext, data: MariArrivalData)
           t("mari.arrival.cards.tightenPrompt", "Tighten its prompt"),
           `Tighten the ${agent.name} agent's prompt. Show the change as a review.`,
           t("mari.arrival.cards.tightenPromptDetail", "≈{{tokens}} tokens · shown as a review", {
-            tokens: tokens(agent.promptLength).toLocaleString(),
+            tokens: formatNumber(tokens(agent.promptLength)),
           }),
           "Pencil",
         ),

@@ -26,6 +26,7 @@ import { buildInventoryTrackerEditPatch } from "../lib/inventory-tracker-edit";
 import { TRACKER_SECTION_AGENT_TYPES, TRACKER_SECTION_RERUN_TITLES } from "../lib/tracker-panel.constants";
 import type { TrackerPanelSection, TrackerSpriteLookup } from "../tracker-panel.types";
 import { SectionIconButton } from "./controls/SectionControls";
+import { TrackerPicturePicker } from "./TrackerPicturePicker";
 import { CharacterTrackerPanel } from "./sections/CharacterTrackerPanel";
 import { CustomTrackerPanel } from "./sections/CustomTrackerPanel";
 import { PersonaInventoryPanel } from "./sections/PersonaInventoryPanel";
@@ -49,6 +50,7 @@ export function TrackerSectionList({
   patchField,
   patchPlayerStats,
   patchPlayerStatsMany,
+  resolveCardCharacterStatus,
   resolveSpriteCharacterId,
   spriteExpressions,
   trackerPanelCollapsedSections,
@@ -86,6 +88,9 @@ export function TrackerSectionList({
       | Partial<NonNullable<GameState["playerStats"]>>
       | ((current: NonNullable<GameState["playerStats"]>) => Partial<NonNullable<GameState["playerStats"]>>),
   ) => void;
+  resolveCardCharacterStatus: (
+    character: PresentCharacter,
+  ) => { status: "card"; characterId: string } | { status: "npc" | "pending" | "error" };
   resolveSpriteCharacterId: (character: PresentCharacter) => string | null;
   spriteExpressions: Record<string, string>;
   trackerPanelCollapsedSections: TrackerPanelCollapsedSections;
@@ -126,6 +131,7 @@ export function TrackerSectionList({
       ? currentGameState.playerStats
       : null;
   const personaStats = Array.isArray(currentGameState.personaStats) ? currentGameState.personaStats : [];
+  const personaPools = Array.isArray(currentGameState.personaPools) ? currentGameState.personaPools : [];
   const presentCharacters = Array.isArray(currentGameState.presentCharacters) ? currentGameState.presentCharacters : [];
   const quests = Array.isArray(playerStats?.activeQuests) ? playerStats.activeQuests : [];
   const customFields = Array.isArray(playerStats?.customTrackerFields) ? playerStats.customTrackerFields : [];
@@ -145,26 +151,29 @@ export function TrackerSectionList({
     addCharacter,
     addPersonaStat,
     addQuest,
-    avatarFileInputRef,
     generateAvatar,
-    handleAvatarFileInputChange,
-    openAvatarUpload,
+    openPicturePicker,
+    picturePicker,
     removeCharacter,
     removeQuest,
+    revertScenePortrait,
     savePersonaStatus,
     updateCharacter,
     updateCustomFields,
     updatePersonaStats,
+    updatePersonaPools,
     updateQuest,
   } = useTrackerMutations({
     activeChatId,
     customFields,
     personaStats,
+    personaPools,
     presentCharacters,
     quests,
     patchField,
     patchPlayerStats,
     removeFeaturedCharacterCard,
+    resolveCardCharacterStatus,
   });
   const isPanelCollapsed = (section: TrackerPanelSection) => trackerPanelCollapsedSections[section] === true;
   const toggleAutoGenerateCharacterAvatars = useCallback(() => {
@@ -243,6 +252,12 @@ export function TrackerSectionList({
                 : undefined
             }
             personaStats={personaStats}
+            personaPools={personaPools}
+            outfit={playerStats?.personaOutfit ?? ""}
+            customFields={playerStats?.personaCustomFields ?? []}
+            onSaveOutfit={(outfit) => patchPlayerStats("personaOutfit", outfit)}
+            onUpdateCustomFields={(fields) => patchPlayerStats("personaCustomFields", fields)}
+            onUpdatePersonaPools={updatePersonaPools}
             action={renderRerunAction("persona")}
             onSaveStatus={savePersonaStatus}
             onUpdatePersonaStats={updatePersonaStats}
@@ -277,8 +292,13 @@ export function TrackerSectionList({
             onUpdateCharacter={updateCharacter}
             onRemoveCharacter={removeCharacter}
             onAddCharacter={addCharacter}
-            onUploadAvatar={openAvatarUpload}
+            onUploadAvatar={openPicturePicker}
             onGeneratePortrait={canGeneratePortraits ? generateAvatar : undefined}
+            onRevertScenePortrait={revertScenePortrait}
+            isCardLookupPending={(character) => {
+              const status = resolveCardCharacterStatus(character).status;
+              return status === "pending" || status === "error";
+            }}
             onToggleFeatured={toggleFeaturedCharacterCard}
             deleteMode={deleteMode}
             addMode={addMode}
@@ -340,13 +360,7 @@ export function TrackerSectionList({
 
   return (
     <>
-      <input
-        ref={avatarFileInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={handleAvatarFileInputChange}
-      />
+      {picturePicker && <TrackerPicturePicker {...picturePicker} />}
       {orderedTrackerSections.map((section) => (
         <div key={section} className="contents">
           {section === "custom" ? beforeCustomSections : null}

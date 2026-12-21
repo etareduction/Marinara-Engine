@@ -1,15 +1,12 @@
-// ──────────────────────────────────────────────
 // Sidecar Local Model — Inference Service
 //
 // Talks to a spawned llama-server subprocess via
 // its OpenAI-compatible localhost HTTP API.
-// ──────────────────────────────────────────────
 
-import { randomUUID } from "crypto";
 import type { SceneAnalysis } from "@marinara-engine/shared";
 import { fitMessagesToContext, llmFetch, sanitizeApiError, type ChatMessage } from "../llm/base-provider.js";
 import { sidecarModelService } from "./sidecar-model.service.js";
-import { sidecarProcessService } from "./sidecar-process.service.js";
+import { sidecarProcessService } from "../../platform/local-models/sidecar-process.service.js";
 import { resolveSidecarRequestModel } from "./sidecar-request-model.js";
 import { isRecord } from "../../utils/large-json.js";
 import { runOnMainModel } from "./main-model-turns.js";
@@ -226,6 +223,8 @@ type StreamChatCompletionOptions = {
   messages: SidecarMessage[];
   maxTokens: number;
   responseFormat?: Record<string, unknown>;
+  /** Overrides the 0 a structured reply otherwise runs at, for prose held to a schema. */
+  temperature?: number;
   signal?: AbortSignal;
 };
 
@@ -258,8 +257,8 @@ async function streamChatCompletionNow(options: StreamChatCompletionOptions): Pr
       stream: true,
       messages: fittedMessages,
       max_tokens: sendMaxTokens,
-      temperature: structuredOutput ? 0 : generation.temperature,
-      top_p: structuredOutput ? 1 : generation.topP,
+      temperature: options.temperature ?? (structuredOutput ? 0 : generation.temperature),
+      top_p: structuredOutput && options.temperature === undefined ? 1 : generation.topP,
       ...(!structuredOutput && generation.topK > 0 ? { top_k: generation.topK } : {}),
     };
     if (responseFormat && backend !== "mlx") {
@@ -419,7 +418,7 @@ async function runTestMessageNow(): Promise<SidecarTestMessageOutput> {
     const shouldKeepRunning = config.useForTrackers || config.useForGameScene;
     const baseUrl = await sidecarProcessService.ensureReady({ forceStart: true });
     const backend = sidecarModelService.getResolvedBackend();
-    const nonce = `marinara-${randomUUID().slice(0, 8)}`;
+    const nonce = `marinara-${crypto.randomUUID().slice(0, 8)}`;
 
     try {
       const body: Record<string, unknown> = {
@@ -702,6 +701,38 @@ export async function runTrackerPrompt(
       signal,
     });
   });
+}
+
+/** A short reply held to a JSON schema, raw: a few lines of battle prose. Ranked with the turn's
+ *  after-reply work, so a reply the player is waiting on still goes first. */
+export async function runShortJsonPrompt(
+  systemPrompt: string,
+  userPrompt: string,
+  options: {
+    name: string;
+    schema: Record<string, unknown>;
+    maxTokens: number;
+    temperature?: number;
+    signal?: AbortSignal;
+  },
+): Promise<string> {
+  return withRequestTracking(() =>
+    runOnMainModel("turn", options.signal, () =>
+      streamChatCompletionNow({
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        maxTokens: options.maxTokens,
+        responseFormat: {
+          type: "json_schema",
+          json_schema: { name: options.name, schema: options.schema, strict: true },
+        },
+        temperature: options.temperature,
+        signal: options.signal,
+      }),
+    ),
+  );
 }
 
 export async function isInferenceAvailable(): Promise<boolean> {

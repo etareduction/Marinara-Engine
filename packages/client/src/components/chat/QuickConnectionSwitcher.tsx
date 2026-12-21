@@ -1,22 +1,23 @@
-// ──────────────────────────────────────────────
 // Quick Connection Switcher — the composer chip shows the model the chat
 // runs (its maker, and whether it follows Main or is this chat's own pick);
 // it opens the shared two-pane chooser. A pick applies to this chat only.
-// ──────────────────────────────────────────────
 import { openAddConnection } from "../../lib/add-connection";
 import { useState, useRef, useCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
-import { Dices, Link, X } from "lucide-react";
+import { Link, X } from "lucide-react";
 import { useUpdateChat, useChat } from "../../hooks/use-chats";
 import { useChatStore } from "../../stores/chat.store";
+import { useDismiss } from "../../hooks/use-dismiss";
+import { FINE_POINTER_QUERY, matchesMediaQuery } from "../../hooks/use-match-media";
 import { cn } from "../../lib/utils";
 import { isQuickPickerShortcut } from "../../lib/keyboard-shortcuts";
-import { isModalOverlayOpen } from "../../lib/modal-overlay-registry";
+import { isModalOverlayOpen } from "../../lib/layer-stack";
 import { useUIStore } from "../../stores/ui.store";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import type { ProfessorMariContextBudget } from "../../lib/professor-mari-context-budget";
 import { ContextBudgetGauge, ContextBudgetIndicator } from "./ContextBudgetIndicator";
 import { ConnectionSwitcherBody, useChatModelPick, useEffectiveChatModel } from "../connections/ConnectionSwitcherBody";
+import { IS_LITE_BUILD } from "../../lib/build-flags";
 
 export function QuickConnectionSwitcher({
   className,
@@ -62,18 +63,11 @@ export function QuickConnectionSwitcher({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // A press outside closes it. Escape stays below: it first steps back out of a pane.
+  useDismiss(menuRef, open, () => setOpen(false), { escape: false, openerRef: btnRef });
   useEffect(() => {
     if (!open) return;
-    const handler = (e: PointerEvent) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(e.target as Node) &&
-        btnRef.current &&
-        !btnRef.current.contains(e.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
+    const doc = btnRef.current?.ownerDocument ?? document;
     // Escape closes the menu wherever focus is: Safari does not focus a tapped or clicked button.
     const onKeyDown = (event: KeyboardEvent) => {
       // Escape while an input method is composing cancels the composition, not the menu.
@@ -88,12 +82,8 @@ export function QuickConnectionSwitcher({
       setOpen(false);
       btnRef.current?.focus();
     };
-    document.addEventListener("pointerdown", handler);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handler);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    doc.addEventListener("keydown", onKeyDown);
+    return () => doc.removeEventListener("keydown", onKeyDown);
   }, [open]);
 
   const hasContextBudget = Boolean(contextBudget);
@@ -144,7 +134,7 @@ export function QuickConnectionSwitcher({
       const menu = menuRef.current;
       // With a mouse, the search takes focus so typing finds any model right away; a touch keyboard
       // would cover the menu, so touch screens keep the first button focused.
-      const modelSearch = window.matchMedia?.("(pointer: fine)").matches
+      const modelSearch = matchesMediaQuery(FINE_POINTER_QUERY)
         ? menu?.querySelector<HTMLElement>("[data-switcher-search]")
         : null;
       const focusTarget =
@@ -178,11 +168,9 @@ export function QuickConnectionSwitcher({
             data-quick-connection-menu
             className={cn(
               // Two panes; a fixed size keeps the menu still while a catalog loads or is filtered.
-              // The solid surface backs the translucent card with the page background (#8833).
-              "mari-chat-style-surface mari-chat-solid-surface fixed z-[9999] flex h-[min(34rem,calc(100dvh-6rem))] w-[min(40rem,calc(100vw-1rem))] flex-col overflow-hidden rounded-xl border border-foreground/10 shadow-2xl",
-              chatMode === "roleplay"
-                ? "[--mari-chat-solid-paint:var(--card)]"
-                : "[--mari-chat-solid-paint:var(--background)]",
+              // The solid surface puts the menu's paint on the opaque page background (#8833). A theme's own menu or window
+              // background is used as it is while Use widget colors in chat is on.
+              "mari-menu mari-chat-style-surface mari-chat-solid-surface fixed z-(--mari-layer-popup) flex h-[min(34rem,calc(100dvh-6rem))] w-[min(40rem,calc(100vw-1rem))] flex-col overflow-hidden",
             )}
             style={pos ? { left: pos.left, top: pos.top, maxHeight: pos.maxHeight } : { visibility: "hidden" as const }}
           >
@@ -190,26 +178,6 @@ export function QuickConnectionSwitcher({
               <h2 id="quick-connection-menu-title" className="min-w-0 flex-1 truncate text-sm font-semibold">
                 {localizeUi("connections.switcher.title")}
               </h2>
-              <button
-                type="button"
-                data-switcher-shuffle
-                onClick={handleToggleRandom}
-                aria-pressed={isRandom}
-                aria-label={localizeUi("connections.switcher.shuffle")}
-                title={localizeUi(
-                  isRandom
-                    ? "ui.chat.quickconnectionswitcher.randomPoolActiveClickToDisable"
-                    : "ui.chat.quickconnectionswitcher.useRandomConnectionFromPool",
-                )}
-                className={cn(
-                  "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg outline-none transition-colors hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-foreground/25 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11",
-                  isRandom
-                    ? "text-[var(--marinara-chat-chrome-accent)]"
-                    : "text-foreground/55 hover:text-foreground/80",
-                )}
-              >
-                <Dices size="1rem" aria-hidden />
-              </button>
               <button
                 type="button"
                 onClick={close}
@@ -220,12 +188,13 @@ export function QuickConnectionSwitcher({
               </button>
             </div>
             <ConnectionSwitcherBody
+              rememberAs="chat"
               onAdd={() => openAddConnection({ job: "main" })}
               current={chatPick.current}
               onApply={chatPick.apply}
               onDone={close}
-              showLocalModel={chatMode !== "game" && import.meta.env.VITE_MARINARA_LITE !== "true"}
-              shuffle={{ active: isRandom }}
+              showLocalModel={chatMode !== "game" && !IS_LITE_BUILD}
+              shuffle={{ active: isRandom, onToggle: handleToggleRandom }}
               followDefault={{ active: chatPick.followsMain, onSelect: chatPick.useDefault }}
               listHeader={
                 contextBudget && (
@@ -236,7 +205,7 @@ export function QuickConnectionSwitcher({
               }
             />
           </div>,
-          document.body,
+          btnRef.current?.ownerDocument.body ?? document.body,
         )
       : null;
 

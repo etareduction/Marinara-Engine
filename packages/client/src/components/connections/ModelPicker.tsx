@@ -32,9 +32,12 @@ import type { JobKey } from "../../lib/connection-jobs";
 import { mediaRowFor, mediaSources, type MediaKind } from "../../lib/media-source";
 import { isDecisionCatalogModel } from "../../lib/connection-model-selection";
 import { NATIVE_DECISION_SOURCE, type ServiceId } from "../modals/create-connection/shared";
-import { ConnectionSwitcherBody } from "./ConnectionSwitcherBody";
+import { ConnectionSwitcherBody, ROW_CLASS } from "./ConnectionSwitcherBody";
+import { ImageReadingSettingsWindow } from "./ImageReadingSettings";
+import { SlidersHorizontal } from "lucide-react";
 import { Tabs } from "../ui/Tabs";
 import { ProviderIcon } from "./ProviderIcon";
+import { FINE_POINTER_QUERY, matchesMediaQuery } from "../../hooks/use-match-media";
 
 type Extra = ConnectionExtraOption;
 
@@ -50,6 +53,7 @@ function ModelPickerSlot({
   title,
   jobName,
   jobKey,
+  showJobSettings = false,
   kind,
   value,
   onChange,
@@ -60,6 +64,7 @@ function ModelPickerSlot({
   rowFilter,
   embedding = false,
   unsetIsOwn = false,
+  defaultRowId,
   restoreFocusRef,
   header,
   confirmCurrent = false,
@@ -70,10 +75,13 @@ function ModelPickerSlot({
   /** Names the job in the toast: "<job> now uses <model>". */
   jobName: string;
   jobKey?: JobKey;
+  /** The last row opens the job's own settings: Image reading's prompt, request and limits. */
+  showJobSettings?: boolean;
   kind: ConnectionPickerKind;
   /** A Model row id, `null` (follows the default) or one of `extraOptions`. */
   value: string | null;
-  onChange: (value: string | null) => void;
+  /** Voice saves asynchronously and resolves false when that failed (it reports the error itself). */
+  onChange: (value: string | null) => void | Promise<boolean | void>;
   /** What the first row says when the job follows its default. */
   defaultText: string;
   includeDefault: boolean;
@@ -84,6 +92,8 @@ function ModelPickerSlot({
   embedding?: boolean;
   /** An empty value is its own "nothing" row, not "follows Main" (the "If it fails" slot). */
   unsetIsOwn?: boolean;
+  /** The Model an empty value runs on when it is not Main (Summary follows the Agents default). */
+  defaultRowId?: string;
   restoreFocusRef?: RefObject<HTMLElement | null>;
   /** Above the list: the slot switch of a job with an "If it fails" Model. */
   header?: ReactNode;
@@ -149,9 +159,10 @@ function ModelPickerSlot({
     return row?.name || row?.model || id || defaultText;
   };
 
-  const commit = (next: string | null, label?: string) => {
+  const commit = async (next: string | null, label?: string) => {
     const previous = value;
-    onChange(next);
+    // A failed save (Voice) has shown its error; "now uses" would be wrong (#10474).
+    if ((await onChange(next)) === false) return;
     toast.success(t("connections.picker.nowUses", { job: jobName, model: label ?? nameOf(next) }), {
       duration: 8000,
       action: { label: t("connections.switcher.undo"), onClick: () => onChangeRef.current(previous) },
@@ -363,6 +374,18 @@ function ModelPickerSlot({
         ? { connectionId: value }
         : null;
 
+  // Image reading keeps what its Model is asked (prompt, request, limits) one row under the list.
+  const [readingSettingsOpen, setReadingSettingsOpen] = useState(false);
+  const readingSettingsLabel = t("connections.imageReading.open");
+  const footer = showJobSettings ? (
+    <div className="shrink-0 border-t border-foreground/10 px-1 py-1">
+      <button type="button" data-picker-job-settings onClick={() => setReadingSettingsOpen(true)} className={ROW_CLASS}>
+        <SlidersHorizontal size="0.875rem" aria-hidden className="mx-[0.3125rem] shrink-0 text-foreground/55" />
+        <span className="min-w-0 flex-1 truncate">{readingSettingsLabel}</span>
+      </button>
+      {readingSettingsOpen && <ImageReadingSettingsWindow onClose={() => setReadingSettingsOpen(false)} />}
+    </div>
+  ) : undefined;
   const onAdd = () => {
     known.current = new Set((accounts ?? []).map((account) => account.id));
     openAddConnection(jobKey ? { job: jobKey, assign: onChangeRef.current, previous: value } : undefined);
@@ -382,6 +405,7 @@ function ModelPickerSlot({
     >
       {header}
       <ConnectionSwitcherBody
+        rememberAs={`job:${jobKey ?? (decision ? "decision" : kind)}`}
         ownRole={jobName}
         kind={decision ? "chat" : kind}
         rowFilter={rowFilter}
@@ -405,6 +429,7 @@ function ModelPickerSlot({
             ? {
                 active: !value,
                 own: kind !== "chat" || decision || embedding || unsetIsOwn,
+                rowId: defaultRowId,
                 label: defaultText,
                 onSelect: async () => {
                   if (value) commit(null);
@@ -468,7 +493,8 @@ function ModelPickerSlot({
           ...extra,
           active: value === extra.value,
           onSelect: async () => {
-            if (value !== extra.value) commit(extra.value);
+            // Its own label: nameOf only knows Model rows, so the toast said "tts-source:pockettts" (#10474).
+            if (value !== extra.value) commit(extra.value, extra.label);
           },
         }))}
         modelFilter={embedding ? isEmbeddingModel : undefined}
@@ -478,8 +504,9 @@ function ModelPickerSlot({
             : undefined
         }
         onAdd={onAdd}
+        listFooter={footer}
         firstAccountId={firstAccountId}
-        autoFocusSearch={typeof window !== "undefined" && !!window.matchMedia?.("(pointer: fine)").matches}
+        autoFocusSearch={matchesMediaQuery(FINE_POINTER_QUERY)}
         className="flex min-h-0 flex-1 flex-col"
       />
     </Modal>
@@ -502,6 +529,10 @@ export function ModelPicker({
   if (!fallback) return <ModelPickerSlot {...props} />;
   const nameOf = (id: string | null, empty: string) => {
     if (!id) return empty;
+    // A choice that is no Model (Voice's on-device sources) names itself: the Voice tab read "Turn voice off"
+    // with a voice picked.
+    const extra = props.extraOptions.find((option) => option.value === id);
+    if (extra) return extra.label;
     if (id === LOCAL_SIDECAR_CONNECTION_ID) return t("connections.select.localModel");
     const row = (rows as Array<{ id: string; name?: string | null; model?: string | null }> | undefined)?.find(
       (item) => item.id === id,
@@ -528,6 +559,7 @@ export function ModelPicker({
             defaultText: noFallback,
             includeDefault: true,
             unsetIsOwn: true,
+            defaultRowId: undefined,
             includeLocalSidecar: false,
             extraOptions: [],
           }

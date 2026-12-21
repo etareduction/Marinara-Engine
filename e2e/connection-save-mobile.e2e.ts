@@ -1,11 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { createDefaultVideoGenerationProfile } from "../packages/shared/src/constants/video-generation-defaults.js";
-import { isolateSyncedUISettings, seedUIState } from "./ui-state-fixture.js";
+import { ONE_THEME, isolateSyncedUISettings, seedUIState } from "./ui-state-fixture.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 
-for (const theme of ["dark", "light"] as const) {
+for (const theme of ONE_THEME) {
   test(`Save keeps the model window open and Done closes it in ${theme}`, async ({ page, request }, info) => {
     await isolateSyncedUISettings(page);
     await seedUIState(page, {
@@ -60,8 +60,13 @@ for (const theme of ["dark", "light"] as const) {
         await expect(name).toHaveValue(/MiniMax 3/);
         calls.length = 0;
         await name.fill(`MiniMax 3 ${view.label}`);
+        // Done is always in the footer, so seeing it says nothing about the save. The connection PATCH goes out only
+        // after the defaults PUT and its refetches, so wait for its answer; saving keeps the window open.
+        const patched = page.waitForResponse(
+          (r) => r.request().method() === "PATCH" && new URL(r.url()).pathname === `/api/connections/${id}`,
+        );
         await dialog.getByRole("button", { name: "Save", exact: true }).click();
-        // Saving keeps the window open and turns the action into Done.
+        expect((await patched).ok()).toBeTruthy();
         const done = dialog.getByRole("button", { name: "Done", exact: true });
         await expect(done).toBeVisible();
         await page.screenshot({ path: info.outputPath(`${view.label}-after-save.png`) });

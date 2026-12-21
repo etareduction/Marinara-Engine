@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Middleware: HTTP Basic Auth + safe-by-default remote lockdown
-// ──────────────────────────────────────────────
 // Set BASIC_AUTH_USER and BASIC_AUTH_PASS to enable HTTP Basic Authentication
 // on every request from non-loopback, non-allowlisted IPs.
 //
@@ -75,6 +73,7 @@ import {
   hasLoginSetupCode,
   isLoginSetupCode,
   listSessions,
+  matchesAdminSecret,
   MIN_LOGIN_PASSWORD_LENGTH,
   normalizeCode,
   readableCode,
@@ -87,12 +86,13 @@ import {
 } from "../config/login-credential.js";
 import { getBasicAuthConfig, isDockerRuntime } from "../config/runtime-config.js";
 import { logger } from "../lib/logger.js";
+import { STANDALONE_PAGE_THEME } from "../lib/standalone-page-theme.js";
 import { deriveServerKey } from "../utils/crypto.js";
 import { cookieValue } from "./android-local-auth.js";
 import { getRequestAccess, isForwardedLoopbackRequest } from "./ip-allowlist.js";
 import { recordRefusal } from "./refused-devices.js";
 // Same grouping as the multiplayer peer server: an IPv4 address, or an IPv6 /64.
-import { multiplayerPeerSocketKey as clientAddressKey } from "../services/multiplayer/peer-server.js";
+import { multiplayerPeerSocketKey as clientAddressKey } from "../platform/multiplayer/peer-server.js";
 
 interface CachedConfig {
   login: LoginConfig;
@@ -163,7 +163,7 @@ function safeEqual(a: Buffer, b: Buffer): boolean {
   return timingSafeEqual(a, b);
 }
 
-// ── Wrong-password throttle ──
+// Wrong-password throttle
 // Kept apart from the /api rate limits, which skip the page and static files.
 
 /** Different wrong passwords one client address may try in a window before it gets 429. */
@@ -223,13 +223,12 @@ function requestSession(request: FastifyRequest, config: CachedConfig): RemoteSe
   return token && key ? findSession(key, token) : null;
 }
 
-/** Direct HTTPS, or HTTPS as reported by a local proxy. Only ever adds Secure, so a wrong report cannot widen access. */
-function isHttpsRequest(request: FastifyRequest): boolean {
+/** A forwarded HTTPS hop only adds Secure to cookies. It conveys no trust in the client or proxy. */
+export function shouldUseSecureCookies(request: FastifyRequest): boolean {
   if (request.protocol === "https") return true;
-  if (!isForwardedLoopbackRequest(request)) return false;
   const proto = request.headers["x-forwarded-proto"];
-  const value = Array.isArray(proto) ? proto[0] : proto;
-  return value?.split(",")[0]?.trim().toLowerCase() === "https";
+  const values = Array.isArray(proto) ? proto : [proto ?? ""];
+  return values.some((value) => value.split(",").some((hop) => hop.trim().toLowerCase() === "https"));
 }
 
 function startBrowserSession(
@@ -241,7 +240,7 @@ function startBrowserSession(
   const key = sessionLoginKey(config);
   if (!key) return false;
   const token = createSession(key, request.headers["user-agent"], method);
-  const secure = isHttpsRequest(request) ? "; Secure" : "";
+  const secure = shouldUseSecureCookies(request) ? "; Secure" : "";
   reply.header(
     "Set-Cookie",
     `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure}`,
@@ -336,6 +335,44 @@ export function trySetupCode(request: FastifyRequest, code: unknown): "ok" | "wr
     }
   }
   return "wrong";
+}
+
+/**
+ * Wrong admin secrets count apart from wrong passwords, per client the way wrong passwords do. Visitors
+ * behind a proxy on this computer count apart from this computer itself: the owner there may need the
+ * secret too (MARINARA_REQUIRE_ADMIN_SECRET_ON_LOOPBACK), and a visitor's guesses must not lock them out.
+ */
+function adminSecretBuckets(request: FastifyRequest): FailureBucket[] {
+  const via = isForwardedLoopbackRequest(request) ? "via|" : "";
+  return failureBuckets(request).map((bucket) => ({ ...bucket, key: `admin|${via}${bucket.key}` }));
+}
+
+/**
+ * Checks an X-Admin-Secret value. Different wrong values count per client like wrong passwords; after
+ * BASIC_AUTH_FAILURE_LIMIT of them a number gives the seconds to wait, and no value is compared until then.
+ */
+export function tryAdminSecret(request: FastifyRequest, value: string): boolean | number {
+  const buckets = adminSecretBuckets(request);
+  const retryAfter = lockoutSeconds(request, buckets);
+  if (retryAfter > 0) return retryAfter;
+  // A value checked without room to count it would be a free guess.
+  if (!hasRoomFor(buckets)) return 1;
+  if (matchesAdminSecret(value)) return true;
+  const guess = createHmac("sha256", HEADER_MAC_KEY).update(value).digest("base64url").slice(0, 16);
+  const before = activeRecord(buckets[0]!.key, Date.now())?.guesses.size ?? 0;
+  countGuess(request, `admin:${guess}`, buckets);
+  const size = failures.get(buckets[0]!.key)?.guesses.size ?? 0;
+  // The first wrong value, not a stale one resent on every request.
+  if (before === 0 && size === 1) logger.warn("[basic-auth] Wrong admin secret from %s", request.ip);
+  if (size === buckets[0]!.limit) {
+    logger.warn(
+      "[basic-auth] %d wrong admin secrets from %s; refusing admin access for %d minutes",
+      size,
+      request.ip,
+      Math.ceil(BASIC_AUTH_FAILURE_WINDOW_MS / 60_000),
+    );
+  }
+  return false;
 }
 
 /** Seconds this client must wait before trying a password again; 0 when it may try now. */
@@ -462,7 +499,7 @@ function clearOwnFailures(request: FastifyRequest) {
 }
 
 /** "Try again in N minutes." for a Retry-After in seconds. */
-function tryAgainIn(seconds: number): string {
+export function tryAgainIn(seconds: number): string {
   const minutes = Math.ceil(seconds / 60);
   return minutes === 1 ? "Try again in 1 minute." : `Try again in ${minutes} minutes.`;
 }
@@ -519,25 +556,26 @@ function wantsHtml(request: FastifyRequest): boolean {
   return typeof value === "string" && value.toLowerCase().includes("text/html");
 }
 
-const PAGE_STYLE = `
+const PAGE_STYLE = `${STANDALONE_PAGE_THEME}
   :root {
-    color-scheme: dark;
-    --bg: #0e1320;
-    --panel: #161c2c;
-    --panel-2: #1d2438;
-    --border: #2a3350;
-    --text: #e8ecf6;
-    --muted: #9aa3bd;
-    --accent: #f4a35d;
+    --panel: #1b1a1e;
+    --panel-2: #242227;
+    --border: #77737b;
     --accent-soft: rgba(244, 163, 93, 0.12);
-    --code-bg: #0a0f1c;
+    --code-bg: var(--bg);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --panel: #fff;
+      --panel-2: #f0ecf5;
+      --border: #817988;
+      --code-bg: #f5f0fc;
+    }
   }
   * { box-sizing: border-box; }
   html { background: var(--bg); }
   html, body { margin: 0; padding: 0; }
   body {
-    background: radial-gradient(1200px 800px at 80% -10%, #1a223a 0%, var(--bg) 60%) no-repeat;
-    color: var(--text);
     font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     min-height: 100dvh;
     display: flex;
@@ -638,7 +676,7 @@ const FORM_STYLE = `
   input { width: 100%; padding: 10px 12px; font: inherit; color: var(--text); background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; }
   input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button { margin-top: 20px; width: 100%; padding: 10px 12px; font: inherit; font-weight: 600; color: var(--bg); background: var(--accent); border: 0; border-radius: 8px; cursor: pointer; }
-  .error { margin: 8px 0 0; color: #f8a5a5; }
+  .error { margin: 8px 0 0; color: var(--error); }
   .panel .hint.after { margin: 14px 0 0; }
 `;
 
@@ -747,10 +785,6 @@ function isTrustedPeer(request: FastifyRequest): boolean {
   return getRequestAccess(request).trustedPeer;
 }
 
-export function hasBasicAuthConfigured(): boolean {
-  return loadConfig() !== null;
-}
-
 export function isBasicAuthSatisfied(request: FastifyRequest): boolean {
   const policy = getRequestAccess(request);
   if (policy.trustedPeer) return true;
@@ -793,7 +827,7 @@ function redirectToLogin(request: FastifyRequest, reply: FastifyReply) {
   reply.redirect(`/login?next=${encodeURIComponent(safeNextPath(request.url))}`, 302);
 }
 
-// ── Fastify onRequest hook ──
+// Fastify onRequest hook
 
 export async function basicAuthHook(request: FastifyRequest, reply: FastifyReply) {
   // Exempt the health endpoint so external probes still work. Its reply adds
@@ -946,7 +980,7 @@ export function hasBrowserSession(request: FastifyRequest): boolean {
   return config !== null && requestSession(request, config) !== null;
 }
 
-// ── Pairing codes ──
+// Pairing codes
 
 const PAIRING_CODE_LENGTH = 8;
 export const PAIRING_CODE_TTL_MS = 5 * 60_000;
@@ -985,7 +1019,7 @@ function redeemPairingCode(hash: Buffer, loginKey: string): "ok" | "expired" | "
   return match.expiresAt <= Date.now() ? "expired" : "ok";
 }
 
-// ── Login page ──
+// Login page
 
 type PageError = { field: "password" | "code"; text: string };
 
@@ -1072,7 +1106,7 @@ export async function loginRoutes(app: FastifyInstance) {
       // The hook skips this page, so a Basic header is not compared here: it would never be counted.
       if (!config || isTrustedPeer(request) || requestSession(request, config)) return reply.redirect(next, 302);
       if (!cookieValue(request, PRE_AUTH_COOKIE)) {
-        const secure = isHttpsRequest(request) ? "; Secure" : "";
+        const secure = shouldUseSecureCookies(request) ? "; Secure" : "";
         reply.header(
           "Set-Cookie",
           `${PRE_AUTH_COOKIE}=${randomBytes(16).toString("base64url")}; Path=/login; HttpOnly; SameSite=Lax${secure}`,
@@ -1192,7 +1226,7 @@ export async function loginRoutes(app: FastifyInstance) {
     const config = loadConfig();
     const session = config && requestSession(request, config);
     if (session) endSession(session.id);
-    const secure = isHttpsRequest(request) ? "; Secure" : "";
+    const secure = shouldUseSecureCookies(request) ? "; Secure" : "";
     reply.header("Set-Cookie", `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`);
     return reply.redirect("/login", 303);
   });

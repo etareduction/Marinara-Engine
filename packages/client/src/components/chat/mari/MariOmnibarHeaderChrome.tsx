@@ -1,5 +1,5 @@
 import { ProfessorMariAskContext } from "@marinara-engine/shared";
-import { Brain, BookOpen, Eye, MessageCircle, Plus, EllipsisVertical } from "lucide-react";
+import { Brain, BookOpen, Eye, MessageCircle, Plus, EllipsisVertical, History } from "lucide-react";
 import { type Dispatch, type KeyboardEvent, type RefObject, type SetStateAction, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -14,6 +14,7 @@ import { ProfessorMariWorkspaceDestination } from "../../../lib/professor-mari-w
 import { revealWaitingField } from "../../layout/omnibar/use-mari-companion";
 import { useUIStore } from "../../../stores/ui.store";
 import { MariTurnReviewEntry } from "./MariTranscript";
+import { REDUCED_MOTION_QUERY, matchesMediaQuery } from "../../../hooks/use-match-media";
 
 /** The omnibar header's Mari parts, portaled into its slots: destinations, her status line, and the phone menu. */
 type MariOmnibarHeaderChromeProps = {
@@ -27,7 +28,7 @@ type MariOmnibarHeaderChromeProps = {
   heldChangeCard: boolean;
   questionCardWaiting: boolean;
   isBusy: boolean;
-  /** UX-30: no model connection yet, so she is not ready to help. */
+  /** No model connection yet, so she is not ready to help. */
   noConnection?: boolean;
   mariPresentationState: ProfessorMariPresentationState;
   omnibarHeaderSlot: HTMLElement | null;
@@ -38,6 +39,8 @@ type MariOmnibarHeaderChromeProps = {
   oneShotContext: ProfessorMariAskContext | null;
   reviewsByTurn: { byMessageId: Map<string, MariTurnReviewEntry[]>; unassigned: MariTurnReviewEntry[] };
   runRestart: () => Promise<void>;
+  /** Changes of this chat still open (waiting on you, or saved with Undo open): the Changes page's count. */
+  openChangeCount: number;
   setHeaderMenuOpen: Dispatch<SetStateAction<boolean>>;
   setWorkspaceDestination: Dispatch<SetStateAction<ProfessorMariWorkspaceDestination>>;
   workspaceDestination: ProfessorMariWorkspaceDestination;
@@ -64,6 +67,7 @@ export function MariOmnibarHeaderChrome({
   oneShotContext,
   reviewsByTurn,
   runRestart,
+  openChangeCount,
   setHeaderMenuOpen,
   setWorkspaceDestination,
   workspaceDestination,
@@ -91,8 +95,15 @@ export function MariOmnibarHeaderChrome({
       Icon: Eye,
       label: localizeUi("ui.chat.homeprofessormarichat.awareOf"),
       shortLabel: localizeUi("ui.chat.homeprofessormarichat.awareOf"),
-      // Slice 74 (slice 73 leftover): one per chip the composer shows, plus what is attached for good.
+      // One per chip the composer shows, plus what is attached for good.
       count: (attachedContext?.length ?? 0) + (composerContextFacets.length || (oneShotContext?.query ? 1 : 0)),
+    },
+    {
+      id: "approvals",
+      Icon: History,
+      label: localizeUi("ui.chat.marichangespanel.title"),
+      shortLabel: undefined,
+      count: openChangeCount,
     },
     {
       id: "chats",
@@ -188,7 +199,7 @@ export function MariOmnibarHeaderChrome({
                   </button>
                 ))}
               </div>
-              {/* Q1: New chat sits right after Chats, one "Chats · +" group; every destination fits the
+              {/* New chat sits right after Chats, one "Chats · +" group; every destination fits the
                   bar at every width, so the header has no ⋮ menu. Q5: the group closes the row. */}
               <button
                 type="button"
@@ -222,7 +233,11 @@ export function MariOmnibarHeaderChrome({
               <EllipsisVertical size="1rem" aria-hidden="true" />
             </button>
             {headerMenuOpen ? (
-              <div ref={headerMenuRef} className="mari-omnibar-header-menu__popover" onKeyDown={onHeaderMenuKeyDown}>
+              <div
+                ref={headerMenuRef}
+                className="mari-menu mari-omnibar-header-menu__popover"
+                onKeyDown={onHeaderMenuKeyDown}
+              >
                 {headerDestinations.map(({ id, Icon, label, count }) => (
                   <button
                     key={id}
@@ -269,11 +284,11 @@ export function MariOmnibarHeaderChrome({
   // Names the open editor only when its held change is the one thing waiting.
   const editorWaiting = useUIStore((s) => (needsYouCount === 1 ? s.mariFieldWaitingCount : 0));
   const scrollToNeedsYou = () => {
-    // Slice 6: as a sheet under the editor, her status jumps to the first field waiting for review.
+    // As a sheet under the editor, her status jumps to the first field waiting for review.
     if (revealWaitingField()) return;
     document.querySelector<HTMLElement>('[data-needs-you="true"]')?.scrollIntoView({
       block: "center",
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      behavior: matchesMediaQuery(REDUCED_MOTION_QUERY) ? "auto" : "smooth",
     });
   };
   const omnibarStatusChrome =
@@ -289,7 +304,7 @@ export function MariOmnibarHeaderChrome({
             ) : mariPresentationState === "broken" ? (
               localizeUi("ui.chat.homeprofessormarichat.statusFailed")
             ) : needsYouCount > 0 ? (
-              // Slice 71 (N7): names the open choices; a tap brings the first card into view.
+              // Names the open choices; a tap brings the first card into view.
               <button type="button" className="mari-status-needs-you" onClick={scrollToNeedsYou}>
                 {editorWaiting > 0
                   ? localizeUi("mari.needsYou.editorWaiting", { count: editorWaiting })

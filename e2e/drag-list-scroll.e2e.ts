@@ -3,6 +3,8 @@ import { expect, test, type Locator } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { seedUIState } from "./ui-state-fixture.js";
 import { hideExistingItems } from "./connections-panel.js";
+import { chooseOption } from "./select-field.js";
+import { settled } from "./settle.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 type Finger = { identifier: number; clientX: number; clientY: number };
@@ -19,6 +21,31 @@ async function touch(target: Locator, type: string, touches: Finger[], changedTo
     },
     { type, touches, changedTouches },
   );
+}
+
+/**
+ * The panel lists are windowed (b234d7e0bd, and the chat list since #9493): only rows near the view are built. Sweeps
+ * the list a screen at a time, from the top again after its end, until `row` is built, so a row above the view is
+ * reached too (the chat list scrolls itself to the open chat, its last row). `inList` is any built row of the list.
+ * Ends with the row in view and holding still: a row counted just after the list scrolled can still be the old
+ * window's, and it is unbuilt when the list re-renders for its new position.
+ */
+async function buildRow(row: Locator, inList: Locator) {
+  await expect(async () => {
+    if (!(await row.count()))
+      await inList.first().evaluate((element) => {
+        let parent = element.parentElement;
+        while (
+          parent &&
+          !(/auto|scroll/.test(getComputedStyle(parent).overflowY) && parent.scrollHeight > parent.clientHeight)
+        )
+          parent = parent.parentElement;
+        if (!parent) return;
+        const atEnd = parent.scrollTop + parent.clientHeight >= parent.scrollHeight - 1;
+        parent.scrollTop = atEnd ? 0 : parent.scrollTop + parent.clientHeight;
+      });
+    await row.scrollIntoViewIfNeeded({ timeout: 1_000 });
+  }).toPass({ timeout: 20_000 });
 }
 
 for (const kind of ["chat", "character", "persona"] as const) {
@@ -50,6 +77,17 @@ for (const kind of ["chat", "character", "persona"] as const) {
       }
       const item = entries[12]!;
       await page.route("**/api/app-settings/ui", (route) => route.fulfill({ json: { value: "" } }));
+      if (kind === "chat")
+        // The folders load after the chats, so the check on the open chat below covers #9841.
+        await page.route(
+          "**/api/chat-folders",
+          async (route) => {
+            const response = await route.fetch();
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            await route.fulfill({ response });
+          },
+          { times: 1 },
+        );
       await seedUIState(page, {
         hasCompletedOnboarding: true,
         chatHelpSeenModes: ["conversation", "roleplay", "game"],
@@ -75,21 +113,19 @@ for (const kind of ["chat", "character", "persona"] as const) {
       const source = (kind === "chat" ? panel.locator(`[data-chat-id="${item.id}"]`) : rows).filter({
         hasText: item.name,
       });
-      // The panel lists are virtual (b234d7e0bd): only rows near the view exist, so on a short screen scroll down a
-      // row at a time until this one is built.
-      await expect(async () => {
-        if (!(await source.count())) await rows.last().scrollIntoViewIfNeeded();
-        await expect(source).toHaveCount(1, { timeout: 1_000 });
-      }).toPass({ timeout: 20_000 });
-      await expect(source).toBeVisible();
       if (kind === "chat") {
         // The chat list scrolls the active chat (its last row) into view, smoothly and a moment after it
-        // loads. Let that finish first, or it scrolls the list away from the row centred below.
+        // loads. Let that finish first, or it scrolls the list away from the rows built and centred below.
+        // Checked before any row is built, so the list's own scroll has to bring the row into view. The folder comes
+        // first: before the folders load, the row can be in view for a moment and then be pushed out.
         const activeRow = panel.locator(`[data-chat-id="${chat.id}"]`);
+        await expect(panel.locator(`[data-chat-folder-id="${folder.id}"]`)).toBeAttached();
         await expect(activeRow).toBeInViewport();
         // Waits until the row stops moving.
         await activeRow.scrollIntoViewIfNeeded();
       }
+      await buildRow(source, rows);
+      await expect(source).toBeVisible();
       const scroller = await source.evaluateHandle((element) => {
         let parent = element.parentElement;
         while (
@@ -124,6 +160,7 @@ for (const kind of ["chat", "character", "persona"] as const) {
             type: "touchMove",
             touchPoints: [{ ...point, y: point.y - step * 20 }],
           });
+          // A swipe's pace: one move every 20 ms.
           await page.waitForTimeout(20);
         }
         await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -192,6 +229,7 @@ for (const kind of ["chat", "character", "persona"] as const) {
         await touch(source, "touchstart", [primary]);
         await touch(source, "touchmove", [{ ...primary, clientY: primary.clientY - 60 }]);
         await touch(source, "touchend", [], [{ ...primary, clientY: primary.clientY - 60 }]);
+        // A fixed wait past the hold: nothing may be picked up in this time.
         await page.waitForTimeout(500);
         await expect(preview).toHaveCount(0);
         await expect.poll(() => source.getAttribute("draggable")).toBe(pendingDraggable);
@@ -267,6 +305,7 @@ for (const kind of ["chat", "character", "persona"] as const) {
         await touch(panel, "touchstart", [primary, secondary], [secondary]);
         await touch(panel, "touchmove", [edgeFinger, secondary], [edgeFinger]);
         const pausedScroll = await scrollTop();
+        // A fixed wait: the list must not scroll in this time.
         await page.waitForTimeout(100);
         expect(await scrollTop()).toBe(pausedScroll);
         await touch(panel, kind === "character" ? "touchcancel" : "touchend", [edgeFinger], [secondary]);
@@ -318,6 +357,7 @@ for (const kind of ["chat", "character", "persona"] as const) {
         const stackRow = panel
           .locator(kind === "chat" ? `[data-chat-id="${entries[0]!.id}"]` : `[data-touch-drag-card="${kind}"]`)
           .filter({ hasText: entries[0]!.name });
+        await buildRow(stackRow, source);
         await stackRow.scrollIntoViewIfNeeded();
         const stackBox = await stackRow.boundingBox();
         expect(stackBox).not.toBeNull();
@@ -430,7 +470,7 @@ test("reordering accepts a drop in the opened insertion gap", async ({ page, req
     if (mobile) await touch(source, "touchmove", [finger]);
     else await page.mouse.move(finger.clientX, finger.clientY);
     await expect(target).toHaveAttribute("data-drag-insert", "before");
-    await page.waitForTimeout(200);
+    await settled(target);
     const opened = await target.boundingBox();
     finger.clientY = opened!.y - 12;
     if (mobile) await touch(source, "touchmove", [finger]);
@@ -520,17 +560,10 @@ test("connection cards sort and move, and folders keep their saved drag order", 
     await page.goto("/");
     await clickTopbarPanel(page, "connections");
     const panel = page.locator(`[data-component="RightPanel${mobile ? "Mobile" : "Desktop"}"]`);
-    // A narrow panel keeps the search full width, so the sort choice lives in the more-actions menu there.
-    const sortLabels: Record<string, RegExp> = { "name-asc": /^A.Z$/, "name-desc": /^Z.A$/, custom: /^Custom$/ };
+    // The sort choice is the toolbar's Sort field beside the search at every width since the shared toolbar (#10353).
+    const sortSelect = panel.getByRole("combobox", { name: "Sort accounts", exact: true });
+    const expectSort = (value: string) => expect(sortSelect).toHaveAttribute("data-value", value);
     const openMenu = () => panel.getByRole("button", { name: /more actions/i }).click();
-    const expectSort = async (value: string) => {
-      await openMenu();
-      await expect(page.getByRole("menuitemradio", { name: sortLabels[value] })).toHaveAttribute(
-        "aria-checked",
-        "true",
-      );
-      await page.keyboard.press("Escape");
-    };
     await expectSort("name-asc");
     await openMenu();
     // Menu keys: arrows wrap, Home and End jump.
@@ -540,7 +573,9 @@ test("connection cards sort and move, and folders keep their saved drag order", 
     await expect(page.locator('[role="menu"] button:not(:disabled)').first()).toBeFocused();
     await page.keyboard.press("ArrowUp");
     await expect(page.locator('[role="menu"] button').last()).toBeFocused();
-    await page.getByRole("menuitemradio", { name: sortLabels["name-desc"] }).click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await chooseOption(page, sortSelect, "Z-A");
     const cards = panel.locator('[data-drag-kind="connection"]');
     await expect
       .poll(() => cards.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.dragId)))
@@ -558,7 +593,7 @@ test("connection cards sort and move, and folders keep their saved drag order", 
     };
     if (mobile) {
       await touch(source, "touchstart", [finger]);
-      await page.waitForTimeout(350);
+      await expect(source).toHaveAttribute("data-drag-source", "true");
       finger.clientX = targetBox.x + targetBox.width / 2;
       finger.clientY = targetBox.y + targetBox.height + 5;
       await touch(source, "touchmove", [finger]);
@@ -604,7 +639,7 @@ test("connection cards sort and move, and folders keep their saved drag order", 
     finger.clientY = folderSourceBox.y + folderSourceBox.height / 2;
     if (mobile) {
       await touch(folderSource, "touchstart", [finger]);
-      await page.waitForTimeout(350);
+      await expect(folderSource).toHaveAttribute("data-drag-source", "true");
       finger.clientY = folderTargetBox.y + 2;
       await touch(folderSource, "touchmove", [finger]);
       await touch(folderSource, "touchend", [], [finger]);
@@ -625,6 +660,19 @@ test("connection cards sort and move, and folders keep their saved drag order", 
         .map((folder) => folder.id);
     };
     await expect.poll(folderOrder).toEqual([folderIds[0], folderIds[2], folderIds[1]]);
+    // The panel reorders the folders when it refetches them, after the save. Chromium's scroll anchoring then scrolls
+    // the list to keep Folder A where it was on screen, which moves the cards below it. Wait for the saved order on
+    // screen before the next drag reads its boxes.
+    await expect
+      .poll(() =>
+        panel
+          .locator('[data-drag-kind="connection-folder"]')
+          .evaluateAll(
+            (nodes, ids) => nodes.map((node) => (node as HTMLElement).dataset.dragId).filter((id) => ids.includes(id!)),
+            folderIds,
+          ),
+      )
+      .toEqual([folderIds[0], folderIds[2], folderIds[1]]);
 
     // A card inside a folder owns its drag: moving it to another folder leaves the folder around it in place.
     const card = panel.locator(`[data-connection-account-id="${accountIds[0]}"]`);
@@ -637,14 +685,18 @@ test("connection cards sort and move, and folders keep their saved drag order", 
       return current.find((row) => row.id === connectionIds[0])?.folderId ?? null;
     };
     const dragCardTo = async (folderId: string, whileDragging?: () => Promise<void>) => {
-      await heading.evaluate((element) => element.scrollIntoView({ block: "center" }));
+      const folder = panel.locator(`[data-drag-id="${folderId}"] > div > button[data-drag-surface]`);
+      // A drag held within 76px of the list's top or bottom scrolls the list, which carries the folder away from the
+      // pointer before the release. Centre the folder, then scroll only as far as the card needs to be on screen.
+      await folder.evaluate((element) => element.scrollIntoView({ block: "center" }));
+      await heading.evaluate((element) => element.scrollIntoView({ block: "nearest" }));
       const from = (await heading.boundingBox())!;
-      const to = (await panel.locator(`[data-drag-id="${folderId}"] > div > button[data-drag-surface]`).boundingBox())!;
+      const to = (await folder.boundingBox())!;
       finger.clientX = from.x + from.width / 2;
       finger.clientY = from.y + from.height / 2;
       if (mobile) {
         await touch(heading, "touchstart", [finger]);
-        await page.waitForTimeout(350);
+        await expect(card).toHaveAttribute("data-drag-source", "true");
         finger.clientX = to.x + to.width / 2;
         finger.clientY = to.y + to.height / 2;
         await touch(heading, "touchmove", [finger]);
@@ -660,6 +712,11 @@ test("connection cards sort and move, and folders keep their saved drag order", 
     };
     await dragCardTo(folderIds[0]!);
     await expect.poll(folderOf).toBe(folderIds[0]);
+    // The panel moves the card when it refetches, after the server has saved the move; the next drag reads its box
+    // then, so wait until the card shows in the folder.
+    await expect(
+      panel.locator(`[data-drag-id="${folderIds[0]}"] [data-connections-row="account:${accountIds[0]}"]`),
+    ).toBeVisible();
     await dragCardTo(folderIds[1]!, async () => {
       await expect(card).toHaveAttribute("data-drag-source", "true");
       expect(await panel.locator(`[data-drag-id="${folderIds[0]}"]`).getAttribute("data-drag-source")).toBeNull();
@@ -667,6 +724,9 @@ test("connection cards sort and move, and folders keep their saved drag order", 
     await expect.poll(folderOf).toBe(folderIds[1]);
     expect(await folderOrder()).toEqual([folderIds[0], folderIds[2], folderIds[1]]);
   } finally {
+    // The deletes below make the page refetch through hideExistingItems' routes; a handler still running when the
+    // page closes would fail the test.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
     for (const id of connectionIds) await request.delete(`/api/connections/${id}`).catch(() => undefined);
     for (const id of accountIds) await request.delete(`/api/connection-accounts/${id}`).catch(() => undefined);
     for (const id of folderIds) await request.delete(`/api/connection-folders/${id}`).catch(() => undefined);

@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Middleware: IP Allowlist
-// ──────────────────────────────────────────────
 // Set IP_ALLOWLIST env var to a comma-separated list of allowed IPs or CIDRs.
 // Examples:
 //   IP_ALLOWLIST=192.168.1.100
@@ -14,8 +12,6 @@
 // forwarding headers count as the remote clients they relay.
 
 import type { FastifyRequest, FastifyReply } from "fastify";
-import { readFileSync } from "node:fs";
-import os, { networkInterfaces } from "node:os";
 import {
   getDockerBypassMode,
   getIpAllowlist,
@@ -29,12 +25,25 @@ import {
   isUnauthenticatedRemoteAllowed,
 } from "../config/runtime-config.js";
 import { logger } from "../lib/logger.js";
+import {
+  hostName,
+  isIP,
+  listNetworkInterfaces,
+  readInterfaceIndexField,
+  readRouteTable,
+  type NetworkInterfaces,
+} from "../platform/host-machine.js";
 import { getAdminSecretSource, getLoginConfig, setProxyLogsVisitorsIn } from "../config/login-credential.js";
 import { evaluateAccessPolicy, isForwardedLoopbackPeer, type AccessFacts, type AccessPolicy } from "./access-policy.js";
-import { firstHeader, parseRequestHostname } from "./host-validation.js";
+import {
+  configuredTrustedHostnames,
+  firstHeader,
+  isLocalNetworkName,
+  parseRequestHostname,
+} from "./host-validation.js";
 import { recordRefusal } from "./refused-devices.js";
 
-// ── CIDR helpers ──
+// CIDR helpers
 
 interface CIDREntry {
   /** 4 bytes for IPv4, 16 bytes for IPv6 */
@@ -128,7 +137,6 @@ function parseCIDR(entry: string): CIDREntry | null {
   return { bytes, prefixLen };
 }
 
-/** Check if the given IP bytes match the CIDR entry. */
 function matchesCIDR(ipBytes: number[], cidr: CIDREntry): boolean {
   const fullBytes = Math.floor(cidr.prefixLen / 8);
   const remainingBits = cidr.prefixLen % 8;
@@ -145,10 +153,10 @@ function matchesCIDR(ipBytes: number[], cidr: CIDREntry): boolean {
   return true;
 }
 
-// ── Loopback CIDRs (always allowed) ──
+// Loopback CIDRs (always allowed)
 const LOOPBACK_CIDRS: CIDREntry[] = [parseCIDR("127.0.0.0/8")!, parseCIDR("::1")!];
 
-// ── Specific interface CIDRs used by the Tailscale / Docker bypass ──
+// Specific interface CIDRs used by the Tailscale / Docker bypass
 // Tailscale assigns Tailnet peer IPs from the CGNAT block 100.64.0.0/10.
 // Docker's default bridge networks live within 172.16.0.0/12.
 const TAILSCALE_CIDR = parseCIDR("100.64.0.0/10")!;
@@ -194,7 +202,7 @@ export function parseDockerDefaultGatewayIp(routeTable: string): string | null {
 /** Read and parse Docker's default gateway once during module initialization. */
 function readDockerDefaultGatewayIp(): string | null {
   try {
-    return parseDockerDefaultGatewayIp(readFileSync("/proc/net/route", "utf8"));
+    return parseDockerDefaultGatewayIp(readRouteTable());
   } catch {
     return null;
   }
@@ -205,7 +213,7 @@ const dockerDefaultGatewayIp = isDockerRuntime() ? readDockerDefaultGatewayIp() 
 function readInterfaceIndex(interfaceName: string, field: "ifindex" | "iflink"): number | null {
   if (!/^[a-z0-9_.:-]+$/iu.test(interfaceName)) return null;
   try {
-    const raw = readFileSync(`/sys/class/net/${interfaceName}/${field}`, "utf8").trim();
+    const raw = readInterfaceIndexField(interfaceName, field).trim();
     if (!/^\d+$/u.test(raw)) return null;
     const value = Number(raw);
     return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -219,9 +227,7 @@ function readInterfaceIndex(interfaceName: string, field: "ifindex" | "iflink"):
  * host namespace. Host-network interfaces link to themselves, so they are not
  * sufficient evidence for the automatic bypass.
  */
-function readContainerPeerInterfaceNames(
-  interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
-): ReadonlySet<string> {
+function readContainerPeerInterfaceNames(interfaces: NetworkInterfaces = listNetworkInterfaces()): ReadonlySet<string> {
   const names = new Set<string>();
   for (const interfaceName of Object.keys(interfaces)) {
     const ifindex = readInterfaceIndex(interfaceName, "ifindex");
@@ -237,12 +243,12 @@ type ParsedDockerInterfaceCidr = { interfaceName: string; cidr: CIDREntry };
 let cachedDockerInterfaces:
   | {
       expiresAt: number;
-      interfaces: ReturnType<typeof networkInterfaces>;
+      interfaces: NetworkInterfaces;
       parsedCidrs: ParsedDockerInterfaceCidr[];
     }
   | undefined;
 
-function parseDockerInterfaceCidrs(interfaces: ReturnType<typeof networkInterfaces>): ParsedDockerInterfaceCidr[] {
+function parseDockerInterfaceCidrs(interfaces: NetworkInterfaces): ParsedDockerInterfaceCidr[] {
   const entries: ParsedDockerInterfaceCidr[] = [];
   for (const [interfaceName, addresses] of Object.entries(interfaces)) {
     for (const address of addresses ?? []) {
@@ -257,7 +263,7 @@ function parseDockerInterfaceCidrs(interfaces: ReturnType<typeof networkInterfac
 function getDockerInterfaceSnapshot() {
   const timestamp = Date.now();
   if (!cachedDockerInterfaces || cachedDockerInterfaces.expiresAt <= timestamp) {
-    const interfaces = networkInterfaces();
+    const interfaces = listNetworkInterfaces();
     cachedDockerInterfaces = {
       expiresAt: timestamp + DOCKER_INTERFACE_CACHE_TTL_MS,
       interfaces,
@@ -276,7 +282,7 @@ function matchesIp(ip: string, cidr: string): boolean {
 /** True only when the client matches an actual container network or its exact gateway. */
 export function isDockerRuntimeNetworkIp(
   ip: string,
-  interfaces?: ReturnType<typeof networkInterfaces>,
+  interfaces?: NetworkInterfaces,
   gatewayIp: string | null = dockerDefaultGatewayIp,
   containerInterfaceNames: ReadonlySet<string> = dockerContainerInterfaceNames,
   parsedInterfaceCidrs?: readonly ParsedDockerInterfaceCidr[],
@@ -299,7 +305,7 @@ export function isDockerRuntimeNetworkIp(
 
 function isDockerCompatibilityNetworkIp(
   ip: string,
-  interfaces: ReturnType<typeof networkInterfaces>,
+  interfaces: NetworkInterfaces,
   gatewayIp: string | null,
   parsedInterfaceCidrs: readonly ParsedDockerInterfaceCidr[] = parseDockerInterfaceCidrs(interfaces),
 ): boolean {
@@ -308,7 +314,7 @@ function isDockerCompatibilityNetworkIp(
   return Boolean(bytes && parsedInterfaceCidrs.some((entry) => matchesCIDR(bytes, entry.cidr)));
 }
 
-// ── Private / non-routable network CIDRs ──
+// Private / non-routable network CIDRs
 // Used by the safe-by-default Basic Auth lockdown to avoid breaking
 // LAN, Docker bridge, Kubernetes pod, and Tailscale traffic when no
 // auth is configured. Public IPs are NOT in this list.
@@ -359,7 +365,7 @@ function getPrivateNetworkCidrs(): CIDREntry[] {
   return cachedPrivateNetworks.entries;
 }
 
-// ── Build allowlist on startup ──
+// Build allowlist on startup
 
 function buildAllowlist(raw: string | null): CIDREntry[] | null {
   if (!raw) return null; // no restriction
@@ -456,7 +462,7 @@ export function isTrustedAuthProxyIp(ip: string): boolean {
   return Boolean(bytes && getTrustedAuthProxies().some((entry) => matchesCIDR(bytes, entry)));
 }
 
-// ── Reusable predicates (shared with basic-auth) ──
+// Reusable predicates (shared with basic-auth)
 
 /** True if the given IP string is a loopback address. */
 /**
@@ -542,7 +548,7 @@ const TAILSCALE_IPV6_CIDR = parseCIDR("fd7a:115c:a1e0::/48")!;
  * Carriers use the same range for mobile data, so the address alone does not prove a tailnet.
  */
 function hasTailscaleInterfaceAddress(
-  interfaces: ReturnType<typeof networkInterfaces>,
+  interfaces: NetworkInterfaces,
   address: string | undefined,
   platform: NodeJS.Platform,
 ): boolean {
@@ -587,26 +593,83 @@ export function hasProxyForwardingHeaders(request: Pick<FastifyRequest, "headers
   return PROXY_FORWARDING_HEADERS.some((header) => hasHeaderValue(request.headers[header]));
 }
 
+function requestHostname(request: Pick<FastifyRequest, "headers">): string | null {
+  return parseRequestHostname(firstHeader(request.headers.host) ?? firstHeader(request.headers[":authority"]));
+}
+
+/** This machine's own name, full or short, and its mDNS `.local` form. */
+function isOwnHostname(hostname: string): boolean {
+  const own = hostName().toLowerCase().replace(/\.$/, "");
+  const short = own.split(".")[0];
+  return hostname === own || hostname === `${own}.local` || hostname === short || hostname === `${short}.local`;
+}
+
+/** A name a browser on this computer uses for it: loopback names and addresses, and the machine's own name. */
+function isLocalHostname(hostname: string): boolean {
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
+  if (hostname === "0.0.0.0" || hostname === "::") return true;
+  // The machine's own name (Debian maps it to 127.0.1.1) is local too.
+  return isOwnHostname(hostname) || isLoopbackIp(hostname);
+}
+
 /**
  * A browser on this computer addresses Marinara by a loopback name. A loopback socket that
  * announces any other Host (a domain or a LAN address) was relayed by a local proxy or tunnel,
  * even when that proxy adds no forwarding headers. A Docker gateway peer that
- * names another Host is relayed too.
+ * names another Host is relayed too, and so is a request whose browser page names
+ * another computer (hasRelayedOrigin).
  */
 function hasRelayedHost(request: Pick<FastifyRequest, "headers">): boolean {
-  const hostname = parseRequestHostname(
-    firstHeader(request.headers.host) ?? firstHeader(request.headers[":authority"]),
-  );
-  if (!hostname) return false;
-  if (hostname === "localhost" || hostname.endsWith(".localhost")) return false;
-  if (hostname === "0.0.0.0" || hostname === "::") return false;
-  // The machine's own name (Debian maps it to 127.0.1.1) is local too.
-  const own = os.hostname().toLowerCase();
-  if (hostname === own || hostname === `${own}.local`) return false;
-  return !isLoopbackIp(hostname);
+  const hostname = requestHostname(request);
+  return (hostname !== null && !isLocalHostname(hostname)) || hasRelayedOrigin(request);
 }
 
-/** Browsers speak HTTP/1.1 or newer; nginx's default proxy_pass speaks HTTP/1.0. */
+/**
+ * A same-origin or same-site request names the page it came from in Origin or Referer, and that page
+ * shares this server's name. A name that is not local means the browser reached Marinara through a
+ * proxy that rewrote the Host, even when the proxy adds no forwarding headers. Cross-site requests
+ * name another site's page, so they say nothing about this server's name.
+ *
+ * Browsers send Sec-Fetch-Site only to HTTPS and loopback addresses, so a browser that reaches
+ * Marinara directly on loopback always sends it, and one behind a plain-HTTP proxy never does.
+ * Without it only Origin counts: a Referer may come from a link on another site.
+ */
+// ponytail: a client that sends no such header (curl, a typed page load) through a proxy that rewrites
+// Host to loopback still looks like this computer. A Host port check would not close that, since such a
+// client picks the port, and it would break the Vite dev proxy and `ssh -L` on another port. Upgrade: a
+// local proof from the launcher, like the Android secret, instead of trust in the loopback address.
+function hasRelayedOrigin(request: Pick<FastifyRequest, "headers">): boolean {
+  const site = firstHeader(request.headers["sec-fetch-site"])?.toLowerCase();
+  const sources =
+    site === undefined
+      ? [request.headers.origin]
+      : site === "same-origin" || site === "same-site"
+        ? [request.headers.origin, request.headers.referer]
+        : [];
+  return sources.some((value) => {
+    const source = firstHeader(value);
+    if (!source || source === "null") return false;
+    try {
+      const hostname = parseRequestHostname(new URL(source).hostname);
+      return hostname !== null && !isLocalHostname(hostname);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * A local-network name (mDNS `.local`, `.home.arpa`, one label for LLMNR) that is neither this
+ * machine's own name nor configured. Any device on the network can answer for such a name, so a
+ * page on it may have been rebound to this server.
+ */
+function hasRebindableHost(request: Pick<FastifyRequest, "headers">): boolean {
+  const hostname = requestHostname(request);
+  if (!hostname || isIP(hostname) || isLocalHostname(hostname) || !isLocalNetworkName(hostname)) return false;
+  return !configuredTrustedHostnames().has(hostname);
+}
+
+/** Browsers speak HTTP/1.1 or newer; nginx before 1.29.7 speaks HTTP/1.0 to upstreams by default. */
 function isHttp10(request: Pick<AccessRequest, "raw">): boolean {
   return request.raw?.httpVersion === "1.0";
 }
@@ -665,6 +728,7 @@ function computeAccessPolicy(request: AccessRequest, dockerNetwork: DockerNetwor
     loopbackIp: isLoopbackIp(ip),
     forwardingHeaders: hasProxyForwardingHeaders(request),
     relayedHost: hasRelayedHost(request),
+    rebindableHost: hasRebindableHost(request),
     http10: isHttp10(request),
     allowlisted: isInIpAllowlist(ip),
     privateNetworkIp: isPrivateNetworkIp(ip),
@@ -697,7 +761,37 @@ function getAccessConfig(): AccessFacts["config"] {
   };
 }
 
-export type PasswordlessPeer = "internet" | "privateNetwork" | "allowlist" | "tailscale" | "docker" | "proxy";
+export type PasswordlessPeer =
+  "internet" | "privateNetwork" | "allowlist" | "tailscale" | "docker" | "proxy" | "headerlessProxy";
+
+/** How long Settings keeps naming a proxy that relayed a visitor without a forwarding header. */
+const HEADERLESS_PROXY_WINDOW_MS = 24 * 60 * 60_000;
+let headerlessProxySeenAt: number | null = null;
+
+/** Logs once, and remembers for the access summary, that a local proxy relays visitors without a forwarding header. */
+function noteHeaderlessProxy(): void {
+  if (headerlessProxySeenAt === null) {
+    logger.warn(
+      "[access] A proxy or tunnel on this computer passes visitors on without a forwarding header. Marinara tells its visitors from you only by the Host, the HTTP version or the page a browser names, so other requests through it count as this computer and skip the login. Make the proxy add X-Forwarded-For (nginx: proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; HAProxy: option forwardfor). See docs/REMOTE_ACCESS.md.",
+    );
+  }
+  headerlessProxySeenAt = Date.now();
+}
+
+const MAX_ANNOUNCED_WITHHELD_HOSTS = 64;
+const announcedWithheldHosts = new Set<string>();
+
+/** Logs once per name that trust by address or an opt-in was withheld because of the name a peer used. */
+function announceWithheldHost(request: AccessRequest): void {
+  const hostname = requestHostname(request) ?? "";
+  if (announcedWithheldHosts.has(hostname) || announcedWithheldHosts.size >= MAX_ANNOUNCED_WITHHELD_HOSTS) return;
+  announcedWithheldHosts.add(hostname);
+  logger.warn(
+    "[access] %s may skip the login by its address but opened Marinara as '%s'. Any device on the network can answer for that name, so it gets no passwordless access. Open Marinara by its IP address, or add the name to TRUSTED_HOSTS if it is yours.",
+    request.ip,
+    hostname,
+  );
+}
 
 /** Startup warning for Docker gateway trust: the server cannot see how the host publishes the port. */
 export function dockerTrustWarning(peers: PasswordlessPeer[]): string | null {
@@ -750,6 +844,7 @@ const NO_PEER_FACTS: Omit<AccessFacts, "config"> = {
   loopbackIp: false,
   forwardingHeaders: false,
   relayedHost: false,
+  rebindableHost: false,
   http10: false,
   allowlisted: false,
   privateNetworkIp: false,
@@ -769,7 +864,7 @@ const NO_PEER_FACTS: Omit<AccessFacts, "config"> = {
  */
 export function getPasswordlessPeers(
   bindHost: string,
-  interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
+  interfaces: NetworkInterfaces = listNetworkInterfaces(),
   withLogin = false,
   platform: NodeJS.Platform = process.platform,
 ): PasswordlessPeer[] {
@@ -819,13 +914,18 @@ export function getPasswordlessPeers(
       !direct || anyAddress,
     ],
   ];
-  return samples
+  const peers = samples
     .filter(([, facts, reachable]) => {
       if (!reachable) return false;
       const policy = evaluateAccessPolicy({ ...NO_PEER_FACTS, ...facts, config });
       return !policy.authRequired && !policy.lockedDown && (!config.ipAllowlistConfigured || policy.ipAllowed);
     })
     .map(([peer]) => peer);
+  // Seen, not configured: such a proxy's visitors count as this computer whenever nothing gives it away.
+  const headerlessSeen =
+    headerlessProxySeenAt !== null && Date.now() - headerlessProxySeenAt < HEADERLESS_PROXY_WINDOW_MS;
+  if (headerlessSeen && config.loopbackProxyAuthRequired && !peers.includes("proxy")) peers.push("headerlessProxy");
+  return peers;
 }
 
 /** True when the request reached this server through a proxy or tunnel. */
@@ -852,7 +952,7 @@ function announceBypass(policy: AccessPolicy, ip: string): void {
       bypassAnnounced.dockerProxyForwarded = true;
     }
   }
-  if (policy.trustedInterface && policy.tailscaleTrusted) {
+  if (policy.trustedPeer && policy.trustedInterface && policy.tailscaleTrusted) {
     if (!bypassAnnounced.tailscale) {
       logger.warn(
         tailscaleMode === "enabled"
@@ -862,7 +962,7 @@ function announceBypass(policy: AccessPolicy, ip: string): void {
       bypassAnnounced.tailscale = true;
     }
   }
-  if (policy.trustedInterface && !policy.tailscaleTrusted) {
+  if (policy.trustedPeer && policy.trustedInterface && !policy.tailscaleTrusted) {
     if (!bypassAnnounced.docker) {
       logger.warn(
         dockerMode === "enabled"
@@ -874,17 +974,19 @@ function announceBypass(policy: AccessPolicy, ip: string): void {
   }
 }
 
-/** getAccessPolicy for the hooks: also logs the bypass a non-loopback peer takes. */
+/** getAccessPolicy for the hooks: also logs the bypass a non-loopback peer takes, and what the owner should fix. */
 export function getRequestAccess(request: Parameters<typeof getAccessPolicy>[0]): AccessPolicy {
   const policy = getAccessPolicy(request);
   if (!isLoopbackIp(request.ip)) announceBypass(policy, request.ip);
+  if (policy.rebindableHostWithheld) announceWithheldHost(request);
+  if (policy.headerlessProxy) noteHeaderlessProxy();
   return policy;
 }
 
 export function isTrustedInterfaceRequest(
   request: Pick<FastifyRequest, "headers" | "ip"> & Partial<Pick<FastifyRequest, "raw">>,
   dockerNetwork: {
-    interfaces?: ReturnType<typeof networkInterfaces>;
+    interfaces?: NetworkInterfaces;
     gatewayIp?: string | null;
     containerInterfaceNames?: ReadonlySet<string>;
     /** Host OS for the Tailscale interface rule; tests pin it. */
@@ -896,7 +998,7 @@ export function isTrustedInterfaceRequest(
   return policy.trustedInterface;
 }
 
-// ── Fastify onRequest hook ──
+// Fastify onRequest hook
 
 export function ipAllowlistHook(request: FastifyRequest, reply: FastifyReply, done: () => void) {
   const allowlist = getAllowlist();

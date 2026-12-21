@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
-// Routes: Synced App Settings (key/value)
-// ──────────────────────────────────────────────
 import type { FastifyInstance } from "fastify";
 import {
   CHAT_SUMMARY_PROMPT_SETTINGS_KEY,
+  SCENE_SUMMARY_PROMPT_SETTINGS_KEY,
   isProfessorMariSeenRunSettingsKey,
   TRANSLATOR_DEFAULTS_SETTINGS_KEY,
   CUSTOM_GENERATION_PARAMETERS_SETTINGS_KEY,
@@ -22,9 +20,14 @@ import {
   featureSettingsSchema,
   FEATURE_MODEL_CONNECTIONS_SETTINGS_KEY,
   featureModelConnectionsSchema,
+  IMAGE_READING_SETTINGS_KEY,
+  imageReadingSettingsSchema,
+  type ImageReadingSettings,
   type FeatureModelConnections,
   type FeatureSettingsResponse,
   impersonatePromptTemplateCatalogSchema,
+  PUSH_NOTIFICATION_SETTINGS_KEY,
+  pushNotificationSettingsUpdateSchema,
   getChatWindowDefaultSettingsKey,
   BUILTIN_EMBEDDING_CONNECTION_ID,
   LOCAL_SIDECAR_CONNECTION_ID,
@@ -43,7 +46,7 @@ import {
   readDefaultEmbeddingConnectionId,
   resetMemoryRecallVectorizerCache,
 } from "../services/memory-recall-embedding.js";
-import { builtinEmbeddingService } from "../services/sidecar/builtin-embedding.service.js";
+import { localModels } from "../services/sidecar/local-models.js";
 import { createAppSettingsStorage } from "../services/storage/app-settings.storage.js";
 import { createConnectionsStorage } from "../services/storage/connections.storage.js";
 import { createChatsStorage } from "../services/storage/chats.storage.js";
@@ -54,15 +57,28 @@ import {
 } from "../utils/stored-secrets.js";
 import { initializeChatWindowDefaults } from "../services/storage/chat-window-defaults.js";
 import { readFeatureModelConnections } from "../services/storage/feature-model-connections.js";
+import { readImageReadingSettings, writeImageReadingSettings } from "../services/storage/image-reading-settings.js";
 import { featureSettingsResponse, loadFeatureSettings } from "../services/features/feature-settings.js";
 import { loadMediaQueueUiSettings } from "../services/image/image-generation-queue.js";
+import { PUSH_NOTIFICATION_SETTINGS_RATE_LIMIT, PUSH_NOTIFICATION_TEST_RATE_LIMIT } from "../middleware/rate-limit.js";
 import { loadGeneratedImageFormatUiSettings } from "../services/image/generated-image-format.js";
 import { notFound } from "../utils/not-found.js";
+import { requirePrivilegedAccess } from "../middleware/privileged-gate.js";
+import {
+  PushNotificationSettingsError,
+  readPushNotificationSettings,
+  sendTestPushNotification,
+  writePushNotificationSettings,
+} from "../services/push-notifications.js";
 
 const ALLOWED_KEYS = new Set([
   "ui",
+  "mari-season-halloween",
+  "mari-season-newyearseve",
+  "mari-season-newyearsday",
   TRANSLATOR_DEFAULTS_SETTINGS_KEY,
   CHAT_SUMMARY_PROMPT_SETTINGS_KEY,
+  SCENE_SUMMARY_PROMPT_SETTINGS_KEY,
   CUSTOM_GENERATION_PARAMETERS_SETTINGS_KEY,
   STORAGE_MIGRATION_NOTICE_SETTINGS_KEY,
   VIDEO_GENERATION_SETTINGS_KEY,
@@ -136,10 +152,12 @@ export async function appSettingsRoutes(app: FastifyInstance) {
       impersonateConnectionId: [LOCAL_SIDECAR_CONNECTION_ID, "random"],
       // The local model cannot read images.
       visionConnectionId: [],
+      scheduleConnectionId: [LOCAL_SIDECAR_CONNECTION_ID, "random"],
       mariFallbackConnectionId: [],
       omnibarAsideFallbackConnectionId: [],
       impersonateFallbackConnectionId: [],
       visionFallbackConnectionId: [],
+      scheduleFallbackConnectionId: [],
     };
     const changes: Partial<FeatureModelConnections> = {};
     for (const [key, id] of Object.entries(input) as Array<[keyof FeatureModelConnections, string | null]>) {
@@ -153,6 +171,13 @@ export async function appSettingsRoutes(app: FastifyInstance) {
     });
     return readFeatureModelConnections(app.db);
   });
+
+  // The Image reading prompt, request and limits. Loading them here also hands them to the captioning runtime.
+  await readImageReadingSettings(app.db).catch(() => undefined);
+  app.get(`/${IMAGE_READING_SETTINGS_KEY}`, (): Promise<ImageReadingSettings> => readImageReadingSettings(app.db));
+  app.put(`/${IMAGE_READING_SETTINGS_KEY}`, async (req): Promise<ImageReadingSettings> =>
+    writeImageReadingSettings(app.db, imageReadingSettingsSchema.partial().parse(req.body)),
+  );
 
   app.get(`/${HOME_CUSTOM_WIDGETS_SETTINGS_KEY}`, () => readHomeWidgetCatalog(app.db));
 
@@ -193,7 +218,7 @@ export async function appSettingsRoutes(app: FastifyInstance) {
   // null clears the default. Its own route so the id is checked and Long-term memory re-indexes.
   app.put(`/${DEFAULT_EMBEDDING_CONNECTION_SETTINGS_KEY}`, async (req, reply) => {
     const { connectionId } = z.object({ connectionId: z.string().trim().min(1).nullable() }).parse(req.body);
-    if (connectionId === BUILTIN_EMBEDDING_CONNECTION_ID && !builtinEmbeddingService.getActiveModel()) {
+    if (connectionId === BUILTIN_EMBEDDING_CONNECTION_ID && !localModels.embedding.getActiveModel()) {
       return reply.status(400).send({ error: "Download the built-in embedding model first" });
     }
     if (
@@ -215,6 +240,57 @@ export async function appSettingsRoutes(app: FastifyInstance) {
       return { connectionId };
     });
   });
+
+  // Push notifications send chat notices to an address the owner picks, and the topic lets anyone read
+  // them, so every route here is privileged like custom tool webhooks.
+  app.get(
+    `/${PUSH_NOTIFICATION_SETTINGS_KEY}`,
+    { config: { rateLimit: PUSH_NOTIFICATION_SETTINGS_RATE_LIMIT } },
+    async (req, reply) => {
+      if (!requirePrivilegedAccess(req, reply, { feature: "Push notifications" })) return;
+      return readPushNotificationSettings(app.db);
+    },
+  );
+
+  app.put(
+    `/${PUSH_NOTIFICATION_SETTINGS_KEY}`,
+    { config: { rateLimit: PUSH_NOTIFICATION_SETTINGS_RATE_LIMIT } },
+    async (req, reply) => {
+      if (!requirePrivilegedAccess(req, reply, { feature: "Push notifications" })) return;
+      try {
+        return await writePushNotificationSettings(app.db, pushNotificationSettingsUpdateSchema.parse(req.body ?? {}));
+      } catch (error) {
+        if (error instanceof PushNotificationSettingsError) return reply.status(400).send({ error: error.message });
+        throw error;
+      }
+    },
+  );
+
+  // A new topic: phones subscribed to the old one stop getting notices.
+  app.post(
+    `/${PUSH_NOTIFICATION_SETTINGS_KEY}/topic`,
+    { config: { rateLimit: PUSH_NOTIFICATION_SETTINGS_RATE_LIMIT } },
+    async (req, reply) => {
+      if (!requirePrivilegedAccess(req, reply, { feature: "Push notifications" })) return;
+      return writePushNotificationSettings(app.db, {}, { rotateTopic: true });
+    },
+  );
+
+  app.post(
+    `/${PUSH_NOTIFICATION_SETTINGS_KEY}/test`,
+    { config: { rateLimit: PUSH_NOTIFICATION_TEST_RATE_LIMIT } },
+    async (req, reply) => {
+      if (!requirePrivilegedAccess(req, reply, { feature: "Push notifications" })) return;
+      try {
+        await sendTestPushNotification(await readPushNotificationSettings(app.db));
+        return { ok: true };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn("[push] Test notification failed: %s", message);
+        return reply.status(error instanceof PushNotificationSettingsError ? 400 : 502).send({ error: message });
+      }
+    },
+  );
 
   app.get<{ Params: { key: string } }>("/:key", async (req, reply) => {
     if (!isAllowedSettingsKey(req.params.key)) {

@@ -1,4 +1,3 @@
-// ──────────────────────────────────────────────
 // Game: Animated / Expressive Text
 //
 // Detects emotional or tonal markers in text and
@@ -23,12 +22,11 @@
 // 2. ALL CAPS → shout, (parenthetical) → whisper
 // 3. Context-based: detects emotional keywords and
 //    wraps matching words with the appropriate effect.
-// ──────────────────────────────────────────────
 import { useMemo } from "react";
 import DOMPurify from "dompurify";
 import { useUIStore } from "../../stores/ui.store";
 
-// ── Effect types & rules ──
+// Effect types & rules
 
 type TextEffect =
   | "shake"
@@ -117,7 +115,7 @@ const EFFECT_CLASS: Record<TextEffect, string> = {
   expand: "anim-text-expand",
 };
 
-// ── Parser ──
+// Parser
 
 /**
  * Parse explicit {effect:text} tags, ALL CAPS, and (parenthetical) text.
@@ -197,7 +195,7 @@ function wrapOutsideTags(html: string, pattern: RegExp, className: string): stri
     .join("");
 }
 
-// ── Per-character wave animation (for wave/chanting) ──
+// Per-character wave animation (for wave/chanting)
 
 function wrapCharactersForWave(html: string): string {
   // Find wave-animated spans and add per-char delay for the wavy motion
@@ -212,7 +210,7 @@ function wrapCharactersForWave(html: string): string {
   });
 }
 
-// ── Component ──
+// Component
 
 interface AnimatedTextProps {
   /** Raw HTML content (already sanitized/formatted). */
@@ -225,24 +223,26 @@ interface AnimatedTextProps {
 
 export function AnimatedText({ html, className, style }: AnimatedTextProps) {
   const textEffectsEnabled = useUIStore((state) => state.gameTextEffectsEnabled);
-  const processedHtml = useMemo(() => {
-    let result = applyTextEffects(html, textEffectsEnabled);
-    result = wrapCharactersForWave(result);
-    // Re-sanitize after our additions
-    return DOMPurify.sanitize(result, {
-      ALLOWED_TAGS: ["strong", "em", "u", "small", "br", "span"],
-      ALLOWED_ATTR: ["class", "style", "title"],
-    });
-  }, [html, textEffectsEnabled]);
+  const processedHtml = useMemo(() => animateTextHtml(html, textEffectsEnabled), [html, textEffectsEnabled]);
 
   return <span className={className} style={style} dangerouslySetInnerHTML={{ __html: processedHtml }} />;
 }
+
+// Game text is model output (choices, summaries, map and combat lines), so it may not
+// bring its own CSS: a url() in a style would load another website as soon as the
+// text shows, past the hold on images from other websites. The only style kept is
+// the wave delay wrapCharactersForWave writes.
+const WAVE_DELAY_STYLE = /^animation-delay:\d+ms$/;
+const gameTextPurifier = DOMPurify();
+gameTextPurifier.addHook("uponSanitizeAttribute", (_node, data) => {
+  if (data.attrName === "style" && !WAVE_DELAY_STYLE.test(data.attrValue)) data.keepAttr = false;
+});
 
 /** Convenience: apply effects to plain text (not pre-formatted HTML). */
 export function animateTextHtml(html: string, enabled = true): string {
   let result = applyTextEffects(html, enabled);
   result = wrapCharactersForWave(result);
-  return DOMPurify.sanitize(result, {
+  return gameTextPurifier.sanitize(result, {
     ALLOWED_TAGS: ["strong", "em", "u", "small", "br", "span"],
     ALLOWED_ATTR: ["class", "style", "title"],
   });

@@ -162,6 +162,7 @@ import { addsVisibleText, errorMessageWithCause, runToolRounds } from "../../rou
 import type { input as SchemaInput } from "zod";
 import { readChatMetadataSecret } from "../../utils/stored-secrets.js";
 import { translateGeneratedMessage } from "../translation.service.js";
+import { outsidePersonAction } from "../llm/providers/claude-subscription/installed-cli.js";
 import { listFolderSync, pathExists, readFileBytes } from "../../platform/files.js";
 import { extname as hostExtname } from "../../platform/host-path.js";
 import { extname } from "../../utils/posix-path.js";
@@ -679,6 +680,7 @@ import {
   choosePagesToSend,
   resolveFilePageEmbedder,
   searchFilePages,
+  type FilePageSource,
 } from "../knowledge/file-pages.js";
 import { messageReplySchema, PROFESSOR_MARI_ID, type GenerationParameterSendMap } from "@marinara-engine/shared";
 import { chunkAndEmbedMessages } from "../memory-recall.js";
@@ -2034,7 +2036,8 @@ export function createGenerationRunner(
       const messagesToTranslate = [...translationMessages];
       translationMessages.clear();
       pendingTranslations.set(input.chatId, (pendingTranslations.get(input.chatId) ?? 0) + 1);
-      void (async () => {
+      // It outlives the request, so it is not the person's own action and never downloads Claude Code.
+      void outsidePersonAction(async () => {
         try {
           for (const [messageId, swipeIndex] of messagesToTranslate) {
             if (!afterGenerationFailure && generationSignal.aborted) break;
@@ -2056,7 +2059,7 @@ export function createGenerationRunner(
           if (remaining > 0) pendingTranslations.set(input.chatId, remaining);
           else pendingTranslations.delete(input.chatId);
         }
-      })();
+      });
     };
 
     try {
@@ -7559,7 +7562,7 @@ export function createGenerationRunner(
             for (const char of agentContext.characters) {
               if (restrictToSelectedSprites && !selectedSpriteIds.has(char.id)) continue;
               // #10076: the worn Form's or Outfit's sprite folder comes first.
-              const sprites = listCharacterSprites(char.id, {
+              const sprites = await listCharacterSprites(char.id, {
                 link: char.wardrobeSpriteLink,
                 linkedFolderIds: char.wardrobeSpriteFolderIds,
               });
@@ -7578,7 +7581,7 @@ export function createGenerationRunner(
               includePersonaSprite &&
               !perChar.some((entry) => entry.characterId === userIdentityId)
             ) {
-              const sprites = listCharacterSprites(userIdentityId, {
+              const sprites = await listCharacterSprites(userIdentityId, {
                 link: persona?.wardrobeSpriteLink,
                 linkedFolderIds: persona?.wardrobeSpriteFolderIds,
               });
@@ -7647,7 +7650,7 @@ export function createGenerationRunner(
 
               library = files.map((f: string) => ({ filename: f, tags: meta[f]?.tags ?? [] }));
               if (currentBackground && isChatBackgroundWeatherVersion(currentBackground)) {
-                const plainName = chatBackgroundPlainPicture(currentBackground);
+                const plainName = await chatBackgroundPlainPicture(currentBackground);
                 if (plainName) agentContext.memory._currentBackground = plainName;
               }
             }
@@ -7805,10 +7808,11 @@ export function createGenerationRunner(
             ) {
               // A search that fails (embedding model gone, say) leaves every file to go whole, as with the switch off.
               try {
-                const files = sourceFileIds.flatMap((fileId) => {
-                  const file = getFilePageSource(fileId);
-                  return file ? [file] : [];
-                });
+                const files: FilePageSource[] = [];
+                for (const fileId of sourceFileIds) {
+                  const file = await getFilePageSource(fileId);
+                  if (file) files.push(file);
+                }
                 const query = sliceTextToLength(
                   agentContext.recentMessages
                     .slice(-4)
@@ -9180,6 +9184,7 @@ export function createGenerationRunner(
           hierarchicalMapsEnabledForChat && (requestChatMode === "roleplay" || requestChatMode === "game")
             ? createAssistantSpatialDirectiveStreamFilter()
             : null,
+          generationSignal,
         );
         const writeContentChunked = async (text: string) => {
           fullResponse += text;
@@ -14077,8 +14082,8 @@ export function createGenerationRunner(
               if (
                 pinnedHere &&
                 backgroundBeforeGeneration &&
-                chatBackgroundPlainPicture(backgroundBeforeGeneration) !==
-                  chatBackgroundPlainPicture(pinnedHere.filename)
+                (await chatBackgroundPlainPicture(backgroundBeforeGeneration)) !==
+                  (await chatBackgroundPlainPicture(pinnedHere.filename))
               ) {
                 return;
               }
@@ -14159,7 +14164,7 @@ export function createGenerationRunner(
                 ) {
                   return;
                 }
-                const weatherPlan = planChatBackgroundVersion(backgroundBeforeGeneration, {
+                const weatherPlan = await planChatBackgroundVersion(backgroundBeforeGeneration, {
                   weather: weatherNow || null,
                   time: timeNow || null,
                 });
@@ -14241,7 +14246,7 @@ export function createGenerationRunner(
               // tracker location, then (without one) by the place name the background plan writes.
               const weatherForReuse = weatherNow;
               const timeForReuse = timeNow;
-              const backgroundLibrary = readBackgroundLibrary();
+              const backgroundLibrary = await readBackgroundLibrary();
               // When only the Decision model saw a move, the tracker still names the old place: match the
               // place name the background plan writes instead, so the old place's picture isn't reused.
               const trackerNamesThisPlace = trackerLocationChanged || tail.requestedBackground || !decidedNewPlace;
@@ -14297,7 +14302,7 @@ export function createGenerationRunner(
               // A picture the chat already had arrives in today's weather and time: its version, made once when missing.
               let generated = picked;
               if (picked.reused === true && (weatherForReuse || timeForReuse)) {
-                const reuseWeather = planChatBackgroundVersion(picked.filename, {
+                const reuseWeather = await planChatBackgroundVersion(picked.filename, {
                   weather: weatherForReuse || null,
                   time: timeForReuse || null,
                 });

@@ -11,7 +11,12 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { createSecureContext } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomicSync } from "./atomic-write.js";
-import { isDockerRuntime, normalizeEnvValue, normalizeRuntimeTimezoneEnv } from "../config/env-values.js";
+import {
+  isDockerRuntime,
+  isPackagedDesktopApp,
+  normalizeEnvValue,
+  normalizeRuntimeTimezoneEnv,
+} from "../config/env-values.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -27,15 +32,53 @@ let envLoaded = false;
 // reload can remove keys that were deleted from the file.
 let envFileKeys = new Set<string>();
 
+/**
+ * Where the packaged desktop app keeps its data and its .env, which its shell chooses and passes in the environment
+ * (desktop/main.mjs). A line for either in that .env is ignored at start and at every reload, so the data stays in its
+ * folder (#11270). Anywhere else the .env may still name them, as before.
+ */
+const DESKTOP_APP_KEYS = ["DATA_DIR", "MARINARA_ENV_FILE"];
+/** The ignored lines last logged, so an unrelated reload does not log them again. */
+let ignoredDesktopLines = "";
+
+/** Takes the packaged app's own keys out of a parsed .env, with a line in the log the first time each is seen. */
+function dropDesktopAppKeys(parsed: Record<string, string>, envPath: string) {
+  if (!isPackagedDesktopApp()) return;
+  const ignored = DESKTOP_APP_KEYS.filter((key) => Object.hasOwn(parsed, key));
+  const seen = ignored.map((key) => `${key}=${parsed[key]}`).join("\n");
+  for (const key of ignored) delete parsed[key];
+  if (seen === ignoredDesktopLines) return;
+  ignoredDesktopLines = seen;
+  if (ignored.length === 0) return;
+  // On the next turn: at start this runs before the logger has finished loading (see ensureEnvFileExists).
+  const dataDir = process.env.DATA_DIR;
+  setImmediate(() => {
+    sharedLogger.warn(
+      "[env] The desktop app keeps its data in %s and chooses its own .env, so the %s %s in %s %s ignored.",
+      dataDir,
+      ignored.join(" and "),
+      ignored.length > 1 ? "lines" : "line",
+      envPath,
+      ignored.length > 1 ? "are" : "is",
+    );
+  });
+}
+
+/** A path from `base` unless it is absolute. */
+function fromBase(base: string, targetPath: string) {
+  return isAbsolute(targetPath) ? targetPath : resolve(base, targetPath);
+}
+
 export function getEnvFilePath() {
+  // Always from the checkout root: the .env's own folder is where the packaged app's other relative paths start.
   const explicit = normalizeEnvValue(process.env.MARINARA_ENV_FILE);
-  if (explicit) return resolveFromRepoRoot(explicit);
+  if (explicit) return fromBase(MONOREPO_ROOT, explicit);
 
   const repoEnvPath = resolve(MONOREPO_ROOT, ".env");
   if (!isDockerRuntime()) return repoEnvPath;
 
   const dataEnvPath = resolve(
-    resolveFromServerRoot(normalizeEnvValue(STARTUP_DATA_DIR) ?? DEFAULT_DOCKER_DATA_DIR),
+    fromBase(SERVER_ROOT, normalizeEnvValue(STARTUP_DATA_DIR) ?? DEFAULT_DOCKER_DATA_DIR),
     ".env",
   );
   if (existsSync(repoEnvPath) && !existsSync(dataEnvPath)) {
@@ -108,6 +151,9 @@ export function loadRuntimeEnv() {
   if (existsSync(envPath)) {
     const result = dotenv.config({ path: envPath, quiet: true });
     if (result.parsed) {
+      // dotenv never overrides the environment, where the desktop app sets these: they only need to stay out of
+      // the keys a reload treats as the file's.
+      dropDesktopAppKeys(result.parsed, envPath);
       envFileKeys = new Set(Object.keys(result.parsed));
     }
   } else {
@@ -153,6 +199,7 @@ export function reloadRuntimeEnv(): EnvReloadResult {
 
   const fileContent = readFileSync(envPath);
   const parsed = dotenv.parse(fileContent);
+  dropDesktopAppKeys(parsed, envPath);
   const newKeys = new Set(Object.keys(parsed));
 
   const added: string[] = [];
@@ -186,14 +233,25 @@ export function reloadRuntimeEnv(): EnvReloadResult {
   return { added, updated, removed, unchanged };
 }
 
-export function resolveFromRepoRoot(targetPath: string) {
-  if (isAbsolute(targetPath)) return targetPath;
-  return resolve(MONOREPO_ROOT, targetPath);
+/**
+ * Where a relative path in a setting starts (#11270). A checkout resolves it from `checkoutBase`, as it always has. The
+ * packaged desktop app's folder holds no settings and each update replaces it, so there it starts at the folder that
+ * holds the .env.
+ */
+function settingsBase(checkoutBase: string) {
+  return isPackagedDesktopApp() ? dirname(getEnvFilePath()) : checkoutBase;
 }
 
+/** A path setting (the TLS files, the import roots): from the checkout root, or the packaged app's .env folder. */
+export function resolveFromRepoRoot(targetPath: string) {
+  if (isAbsolute(targetPath)) return targetPath;
+  return resolve(settingsBase(MONOREPO_ROOT), targetPath);
+}
+
+/** A data folder setting (DATA_DIR, FILE_STORAGE_DIR): from the server's folder, or the packaged app's .env folder. */
 export function resolveFromServerRoot(targetPath: string) {
   if (isAbsolute(targetPath)) return targetPath;
-  return resolve(SERVER_ROOT, targetPath);
+  return resolve(settingsBase(SERVER_ROOT), targetPath);
 }
 
 /** node:path's resolve, for the getters in config/runtime-config.ts, which import no Node built-in. */

@@ -6,6 +6,7 @@ import {
   isRateLimitError,
   withLlmQueueListener,
   withLlmRequestActivityListener,
+  withLlmThinkingListener,
 } from "./base-provider.js";
 import { getFallbackFirstOutputTimeoutMs } from "../../config/runtime-config.js";
 import { createLLMProvider } from "./provider-registry.js";
@@ -139,7 +140,7 @@ export class FirstOutputDeadline {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private fire: () => void = () => undefined;
   private endsAt = 0;
-  /** Time left while the clock is stopped (the primary waits for its account's turn); null while it runs. */
+  /** Time left while the clock is stopped (see pause()); null while it runs. */
   private remaining: number | null = null;
 
   constructor(
@@ -173,7 +174,10 @@ export class FirstOutputDeadline {
     this.timer.unref?.();
   }
 
-  /** The primary waits for its account's turn: its request is not sent yet, so the clock stops. */
+  /**
+   * The clock stops while nothing is asked of the primary: its request waits for its account's turn, or the caller has
+   * not taken the last piece yet.
+   */
   pause(): void {
     if (!this.timer) return;
     clearTimeout(this.timer);
@@ -181,7 +185,7 @@ export class FirstOutputDeadline {
     this.remaining = Math.max(0, this.endsAt - Date.now());
   }
 
-  /** The primary's request goes out: the clock runs on from where it stopped. */
+  /** The primary's request goes out, or it is read again: the clock runs on from where it stopped. */
   resume(): void {
     if (this.remaining === null) return;
     const left = this.remaining;
@@ -189,9 +193,30 @@ export class FirstOutputDeadline {
     this.start(left);
   }
 
-  /** Stops and starts the clock while a call made in `operation` waits in its account's queue. */
-  outsideQueue<T>(operation: () => T): T {
-    return withLlmQueueListener((waiting) => (waiting ? this.pause() : this.resume()), operation);
+  /**
+   * Hands the caller a piece of the primary's answer with the clock stopped. The caller may wait for a slow reader
+   * before it has sent the piece on (#11270), and the primary is not read meanwhile: that is not the primary being
+   * silent, and the fallback's words must not start while the caller still has some of the piece to send.
+   */
+  async handOver(deliver: () => unknown): Promise<void> {
+    this.pause();
+    try {
+      await deliver();
+    } finally {
+      this.resume();
+    }
+  }
+
+  /**
+   * Runs a primary call under the deadline. The clock stops while the call waits in its account's queue, and a
+   * thinking event meets the deadline even without text: Opus 5.6 and Sonnet 5.6 can reason for minutes before their
+   * first summary.
+   */
+  watchPrimary<T>(operation: () => T): T {
+    return withLlmThinkingListener(
+      () => this.met(),
+      () => withLlmQueueListener((waiting) => (waiting ? this.pause() : this.resume()), operation),
+    );
   }
 
   /** The primary said something: from here on only the ordinary timeouts apply. */
@@ -406,7 +431,7 @@ export class ConnectionFallbackProvider extends BaseLLMProvider {
                   deadline.met();
                   reportPrimary();
                 }
-                await options.onToken?.(chunk);
+                await deadline.handOver(() => options.onToken?.(chunk));
               },
             }
           : {}),
@@ -423,7 +448,7 @@ export class ConnectionFallbackProvider extends BaseLLMProvider {
       );
       try {
         const next = () => {
-          const step = deadline.outsideQueue(() => generation.next());
+          const step = deadline.watchPrimary(() => generation.next());
           // A step still running when the deadline passed may fail later: that failure is no one's to report.
           step.catch(() => undefined);
           return Promise.race([step, deadline.expired]);
@@ -435,7 +460,10 @@ export class ConnectionFallbackProvider extends BaseLLMProvider {
             deadline.met();
             reportPrimary();
           }
+          // The caller's time with the piece is not the primary's, as in handOver().
+          deadline.pause();
           yield result.value;
+          deadline.resume();
           result = await next();
         }
         if (emittedUsableOutput || options.signal?.aborted) {
@@ -545,7 +573,7 @@ export class ConnectionFallbackProvider extends BaseLLMProvider {
                   deadline.met();
                   if (!options.onTokenKeepaliveOnly) emittedUsableOutput = true;
                 }
-                await options.onToken?.(chunk);
+                await deadline.handOver(() => options.onToken?.(chunk));
               },
             }
           : {}),
@@ -556,7 +584,7 @@ export class ConnectionFallbackProvider extends BaseLLMProvider {
         },
       };
       const call = () =>
-        deadline.outsideQueue(() =>
+        deadline.watchPrimary(() =>
           this.primary.chatComplete(
             prepareAssistantReasoningPrefillMessages(messages, this.primarySupportsAssistantReasoningPrefill),
             primaryOptions,

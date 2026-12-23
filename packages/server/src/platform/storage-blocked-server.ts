@@ -13,6 +13,7 @@ import { logger } from "../lib/logger.js";
 import { STANDALONE_PAGE_THEME } from "../lib/standalone-page-theme.js";
 import { StorageMigrationSpaceError } from "../db/migration-free-space.js";
 import { StorageMigrationCollisionError } from "../db/persona-library-migration.js";
+import { onStopMessage } from "./shutdown-signals.js";
 
 /** On Termux, how long the blocked server waits without a request before it exits. */
 const STORAGE_BLOCKED_TERMUX_IDLE_MS = 15 * 60 * 1000;
@@ -191,6 +192,7 @@ export async function serveStorageBlocked(
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  onStopMessage(stop);
   // Termux holds an Android wake lock until the server exits, so an idle blocked server would keep
   // the phone awake. Exit once nobody has asked for the explanation for a while; the APK and the
   // browser already showed it.
@@ -208,9 +210,10 @@ export async function serveStorageBlocked(
     server.on("request", armIdleExit);
     armIdleExit();
   }
-  // The launcher opens its browser on ready; here that shows the explanation.
+  // The launcher opens its browser on ready; here that shows the explanation. The desktop app reads `blocked` after it
+  // moved the data folder, to go back to the old one.
   if (process.connected) {
-    process.send?.({ type: "marinara:ready" }, (error: Error | null) => {
+    process.send?.({ type: "marinara:ready", blocked: true }, (error: Error | null) => {
       if (error) logger.warn(error, "[startup] Could not notify the launcher of readiness");
     });
   }

@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { RESOURCE_LIST_RATE_LIMIT } from "../middleware/rate-limit.js";
 import { logger } from "../lib/logger.js";
+import { NotAvailableOnDeviceError } from "../lib/app-error.js";
 import { join, extname, basename, dirname, relative, resolve, sep } from "../platform/host-path.js";
 import { z } from "zod";
 import { assetTagNeedsMatch, base64ToBytes, utf8ByteLength } from "@marinara-engine/shared";
@@ -24,9 +25,13 @@ import {
 import { requirePrivilegedAccess } from "../middleware/privileged-gate.js";
 import { getSharp } from "../utils/sharp.js";
 import { openFolderInFileManager } from "../platform/open-folder-in-file-manager.js";
-import { fileInfoSync, makeFolderSync, openFileForReading, realPathSync } from "../platform/files.js";
+import { fileInfoSync, makeFolderSync, openFileForReading, readFileBytes, realPathSync } from "../platform/files.js";
 import { parseThumbnailWidth, resolveThumbPath } from "../services/image/image-thumbnail.js";
-import { sendValidatedMediaFile, validateImageAssetFile } from "../utils/media-file-security.js";
+import {
+  sendValidatedMediaFile,
+  validateImageAssetFile,
+  type ValidatedVideoFile,
+} from "../utils/media-file-security.js";
 import { notFound } from "../utils/not-found.js";
 import { openUnchangedMusicFile, pickMusicFolder } from "../platform/local-music-folder.js";
 import {
@@ -180,14 +185,14 @@ export async function gameAssetsRoutes(app: FastifyInstance) {
     if (IMAGE_EXTS.has(ext)) {
       const image = await validateImageAssetFile(filePath, safeRelativePath, { allowSvg: true });
       if (!image) return notFound(reply, "Asset not found");
-      // A generated WebP is passive even if the source path is swapped after validation.
+      // A generated preview is a passive picture even if the source path is swapped after validation.
       const width = parseThumbnailWidth((req.query as { w?: string }).w);
       // The store at the folder's real place, so the preview is keyed by the file's real path.
       const thumbPath = width ? await resolveThumbPath(assets, relative(assets.root, filePath), width, image) : null;
       if (thumbPath) {
         await image.handle.close().catch(() => undefined);
         return reply
-          .header("Content-Type", "image/webp")
+          .header("Content-Type", MIME_MAP[extname(thumbPath)] ?? "image/webp")
           .header("Cache-Control", "public, max-age=604800")
           .send((await openFileForReading(thumbPath)).createReadStream());
       }
@@ -199,10 +204,24 @@ export async function gameAssetsRoutes(app: FastifyInstance) {
       });
     }
     if (MUSIC_FILE_EXTENSIONS.has(ext)) {
-      return reply
-        .header("Content-Type", mime)
-        .header("Cache-Control", "public, max-age=604800")
-        .sendFile(safeRelativePath, GAME_ASSETS_DIR);
+      // The checked real path, opened and sent in parts with the ranges audio elements ask for: the phone build's
+      // router has no reply.sendFile() (#11270). Cache-Control stays public, max-age=0, which @fastify/static sent.
+      let handle: ValidatedVideoFile["handle"] | undefined;
+      let file: Awaited<ReturnType<ValidatedVideoFile["handle"]["stat"]>>;
+      try {
+        handle = await openFileForReading(filePath);
+        file = await handle.stat();
+        if (!file.isFile()) throw new Error("Not a file");
+      } catch {
+        await handle?.close().catch(() => undefined);
+        return notFound(reply, "Asset not found");
+      }
+      reply.header("Content-Type", mime);
+      return sendValidatedMediaFile(
+        reply,
+        { mimeType: mime, handle, size: file.size, mtimeMs: file.mtimeMs },
+        { method: req.method, rangeHeader: req.headers.range },
+      );
     }
     return reply
       .header("Content-Type", "application/octet-stream")
@@ -248,12 +267,15 @@ export async function gameAssetsRoutes(app: FastifyInstance) {
     }
 
     // Bind the check to the file actually opened (#8915): see openUnchangedMusicFile.
-    const handle = await openUnchangedMusicFile(canonicalPath, (path) => musicDjFolderFile(app.db, path));
-    if (!handle) return notFound(reply, "Music file not found");
+    const file = await openUnchangedMusicFile(canonicalPath, (path) => musicDjFolderFile(app.db, path));
+    if (!file) return notFound(reply, "Music file not found");
 
-    const mime = MIME_MAP[realExt] ?? "application/octet-stream";
-    const stream = handle.createReadStream();
-    return reply.header("Content-Type", mime).header("Cache-Control", "private, max-age=60").send(stream);
+    // Sent from that handle, with the byte ranges WebKit's audio element needs before it plays a source (#11270).
+    return sendValidatedMediaFile(
+      reply,
+      { ...file, mimeType: MIME_MAP[realExt] ?? "application/octet-stream" },
+      { method: req.method, rangeHeader: req.headers.range, cacheControl: "private, max-age=60" },
+    );
   });
 
   app.post("/upload", async (req, reply) => {
@@ -423,6 +445,7 @@ export async function gameAssetsRoutes(app: FastifyInstance) {
     try {
       await openFolderInFileManager(assets.pathOf(realTarget));
     } catch (err) {
+      if (err instanceof NotAvailableOnDeviceError) throw err;
       logger.warn(err, "Could not open game assets folder");
       return reply.status(500).send({ error: "Could not open game assets folder" });
     }
@@ -778,7 +801,7 @@ export async function gameAssetsRoutes(app: FastifyInstance) {
     }
 
     // ignoreBOM keeps a leading byte-order mark in the text, as Node's UTF-8 reading did.
-    const content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(assets.readSync(filePath));
+    const content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await readFileBytes(assets.pathOf(filePath)));
     return { content };
   });
 

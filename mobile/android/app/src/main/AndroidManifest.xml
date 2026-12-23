@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!--
+      ACCESS_NETWORK_STATE (no dialog): the core's name lookups (HostHttpPlugin) tell "no network" from "no such name",
+      which Android's resolver answers alike.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!--
+      RECORD_AUDIO: asked for only when the Engine's page (over https) asks for the microphone, never at install or at
+      start-up. MODIFY_AUDIO_SETTINGS needs no dialog; the web view uses it to set up audio capture.
+      WRITE_EXTERNAL_STORAGE: Android 8 and 9 only, asked for the first time the app saves a file to Downloads. From
+      Android 10 the app adds new files there through MediaStore, which needs no permission.
+    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <!--
+      usesCleartextTraffic: an Engine on a home network is reached over plain http (for example
+      http://192.168.1.50:7860), because a local address cannot get a certificate the phone trusts. Android refuses
+      http unless the app allows it. https hosts still need a certificate the system trusts.
+      allowBackup, dataExtractionRules, fullBackupContent: the Engine's data folder (files/engine/data) moves to a new
+      phone with a phone-to-phone transfer, from Android 9. Nothing goes to Google's cloud backup, and the rest of the
+      app never leaves the phone: the web view's sign-in cookies, any remembered password and the saved address. Android
+      12 and later read dataExtractionRules, Android 8 to 11 fullBackupContent. allowBackup has to be true: "false" stops
+      the transfer on Android 9 to 11. On 12 and later it stops only the cloud backup on phones from some makers, and a
+      transfer without rules then takes the whole app, cookies included.
+    -->
+    <application
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme.NoActionBar"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+            android:exported="true"
+            android:launchMode="singleTask">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Long press on the app icon: Change server. -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+    </application>
+</manifest>

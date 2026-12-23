@@ -73,11 +73,11 @@ export function rejectsClaudeAssistantPrefill(model: string): boolean {
   );
 }
 
-/** https://code.claude.com/docs/en/model-config */
+/** Also behind Bedrock's wrapper (`us.anthropic.claude-haiku-4-5`). https://code.claude.com/docs/en/model-config */
 export function isClaudeManualThinkingModel(model: string): boolean {
   const id = bareCapabilityModelId(model);
   return (
-    id.startsWith("claude-") &&
+    /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-/u.test(id) &&
     !isClaudeAdaptiveOnlyNoSamplingModel(id) &&
     !/claude-(?:opus|sonnet)-4[.-]6(?:$|-)|claude-haiku-5[.-]5(?:$|-)/u.test(id)
   );
@@ -171,28 +171,53 @@ export function impliesProxyThinking(model: string): boolean {
 // Opus 4.7 and later Opus 4 releases, but not the dated Opus 4 id (claude-opus-4-20250514), which still samples.
 const CLAUDE_ADAPTIVE_ONLY_OPUS_RE = /claude-opus-4-(?:[7-9]|[1-9]\d)(?!\d)/;
 
-/** Native Claude ID and the dotted ID used by OpenRouter/compatible gateways. */
-export function isClaudeOpus55Model(model: string): boolean {
-  return /(?:^|\/)claude-opus-5[.-]5(?:$|[-:])/u.test(capabilityModelId(model));
+/**
+ * Claude Opus 5.5, Opus 5.6 and Sonnet 5.6: thinking is always on, with no setting that turns it off ("disabled" and
+ * "between_tools" return a 400), and effort defaults to medium. Native IDs, the dotted IDs gateways use
+ * (`anthropic/claude-sonnet-5.6`) and Bedrock's (`global.anthropic.claude-opus-5-6`) all match. Later 5.x IDs do not:
+ * their rules are not published yet.
+ * https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6
+ * https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6
+ */
+export function isClaudeAlwaysThinkingMediumDefaultModel(model: string): boolean {
+  return /(?:^|[/.])claude-(?:opus-5[.-][56]|sonnet-5[.-]6)(?:$|[-:])/u.test(capabilityModelId(model));
 }
 
-/** Native Claude ID and the dotted ID used by OpenRouter/compatible gateways. */
+/**
+ * Claude Sonnet 5.5: the native ID, the dotted ID used by OpenRouter/compatible gateways and Bedrock's
+ * (`us.anthropic.claude-sonnet-5-5-v1:0`).
+ */
 export function isClaudeSonnet55Model(model: string): boolean {
-  return /(?:^|\/)claude-sonnet-5[.-]5(?:$|[-:])/u.test(capabilityModelId(model));
+  return /(?:^|[/.])claude-sonnet-5[.-]5(?:$|[-:])/u.test(capabilityModelId(model));
 }
 
 /**
  * Claude models that reject disabled thinking, forced tool choice, assistant prefill and
  * non-default sampling. Sonnet 5.5 can still skip up-front thinking, but only with the native
- * `between_tools` setting, which OpenAI-compatible gateways cannot send.
+ * `between_tools` setting, which OpenAI-compatible gateways cannot send. Bedrock's IDs
+ * (`global.anthropic.claude-fable-5-2`) match too.
  * https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5
  * https://platform.claude.com/docs/en/models/fable-5-2/migration-guide
  */
 export function isClaudeStrictRequestModel(model: string): boolean {
   return (
-    isClaudeOpus55Model(model) ||
+    isClaudeAlwaysThinkingMediumDefaultModel(model) ||
     isClaudeSonnet55Model(model) ||
-    /(?:^|\/)claude-(?:fable|mythos)-5[.-]2(?:$|[-:])/u.test(capabilityModelId(model))
+    /(?:^|[/.])claude-(?:fable|mythos)-5[.-]2(?:$|[-:])/u.test(capabilityModelId(model))
+  );
+}
+
+/**
+ * Claude models with preserved thinking: a thinking block sent back is tied to the system prompt, tools and messages
+ * before it, and a change there makes it invalid (a 400 by default on Opus 5.6, Sonnet 5.6, Fable 5.2, Mythos 5.2 and
+ * Mythos 5.1, and possibly on the others). The strict request models, plus Fable 5.1, Mythos 5.1 and Haiku 5.5.
+ * Bedrock's IDs (`us.anthropic.claude-sonnet-5-5`) match too.
+ * https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+ */
+export function isClaudePreservedThinkingModel(model: string): boolean {
+  return (
+    isClaudeStrictRequestModel(model) ||
+    /(?:^|[/.])claude-(?:(?:fable|mythos)-5[.-]1|haiku-5[.-]5)(?:$|[-:])/u.test(capabilityModelId(model))
   );
 }
 
@@ -694,6 +719,8 @@ export const OPENAI_MODELS: KnownModel[] = [
 // Anthropic / Claude (from #model_claude_select)
 
 export const ANTHROPIC_MODELS: KnownModel[] = [
+  { id: "claude-opus-5-6", name: "claude-opus-5-6", context: 1000000, maxOutput: 128000 },
+  { id: "claude-sonnet-5-6", name: "claude-sonnet-5-6", context: 1000000, maxOutput: 128000 },
   { id: "claude-opus-5-5", name: "claude-opus-5-5", context: 1000000, maxOutput: 128000 },
   { id: "claude-opus-5", name: "claude-opus-5", context: 1000000, maxOutput: 128000 },
   { id: "claude-sonnet-5-5", name: "claude-sonnet-5-5", context: 1000000, maxOutput: 128000 },
@@ -740,6 +767,8 @@ export const ANTHROPIC_MODELS: KnownModel[] = [
 // fallback before Claude Code has cached one. We keep it to the current tool-eligible
 // families to avoid offering retired aliases the subscription path rejects.
 export const CLAUDE_SUBSCRIPTION_MODELS: KnownModel[] = [
+  { id: "claude-opus-5-6", name: "Claude Opus 5.6", context: 1000000, maxOutput: 128000 },
+  { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", context: 1000000, maxOutput: 128000 },
   { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1000000, maxOutput: 128000 },
   { id: "claude-opus-5", name: "Claude Opus 5", context: 1000000, maxOutput: 128000 },
   { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1000000, maxOutput: 128000 },
@@ -1002,6 +1031,12 @@ export const XAI_MODELS: KnownModel[] = [
   { id: "grok-code-fast-1-0825", name: "Grok Code Fast 1 0825", context: 256000, maxOutput: 0 },
   { id: "grok-code-fast-1-0831", name: "Grok Code Fast 1 0831", context: 256000, maxOutput: 0 },
 ];
+
+/**
+ * xAI's text-to-speech models, as https://docs.x.ai/developers/models names them. None of its model endpoints lists
+ * one, and its speech endpoint takes no model, so model discovery adds these to an xAI account's list.
+ */
+export const XAI_SPEECH_MODELS: KnownModel[] = [{ id: "grok-tts", name: "Grok TTS", context: 0, maxOutput: 0 }];
 
 // Grok CLI (Subscription via local Grok Build auth)
 // Account-tier availability is discovered from the installed CLI with
@@ -1526,7 +1561,7 @@ const AUDIO_GEN_MODELS: KnownModel[] = [
   // PocketTTS (local)
   { id: "pocket-tts", name: "PocketTTS", context: 0, maxOutput: 0 },
   // xAI
-  { id: "grok-tts", name: "Grok TTS", context: 0, maxOutput: 0 },
+  ...XAI_SPEECH_MODELS,
 ];
 
 function isProviderHost(hostname: string, domain: string): boolean {
@@ -1753,8 +1788,9 @@ const PROXY_MODEL_SUFFIX_RE =
 /**
  * The catalog form of a proxy or gateway id: no tags or modifiers, no namespace path (OpenRouter, Bifrost and
  * LiteLLM `vendor/…`, Chutes `deepseek-ai/…`, CLIProxyAPI `provider://…`), no `:variant` (OpenRouter `:free`, NanoGPT
- * `:thinking`), no Bedrock wrapper (`us.anthropic.…-v1:0`), Vertex date pins as Anthropic's (`@20250805` is
- * `-20250805`), and hyphenated Claude versions (Poe and OpenRouter `claude-opus-4.6`).
+ * `:thinking`), no Bedrock wrapper (`us.anthropic.…-v1:0`; AWS lists newer Claude models without the version, as in
+ * `global.anthropic.…`), Vertex date pins as Anthropic's (`@20250805` is `-20250805`), and hyphenated Claude versions
+ * (Poe and OpenRouter `claude-opus-4.6`).
  */
 export function catalogModelId(modelId: string): string {
   return (
@@ -1763,7 +1799,7 @@ export function catalogModelId(modelId: string): string {
       .pop() ?? ""
   )
     .split(":", 1)[0]!
-    .replace(/^(?:[a-z]+\.)?anthropic\.(claude-.+)-v\d+$/u, "$1")
+    .replace(/^(?:[a-z-]+\.)?anthropic\.(claude-.+?)(?:-v\d+)?$/u, "$1")
     .replace(/^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)\.(\d+)/u, "$1-$2");
 }
 

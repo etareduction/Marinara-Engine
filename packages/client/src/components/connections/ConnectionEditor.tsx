@@ -10,6 +10,7 @@ import {
   isChatProvider,
 } from "@marinara-engine/shared";
 import { isConnectionFlagFalse, isLanguageGenerationConnection } from "../../lib/connection-filters";
+import { voiceForEditedModel } from "../../lib/media-source";
 import { useConnectionAccounts } from "../../hooks/use-connection-accounts";
 import { ConnectionEditorLoading } from "./ConnectionEditorLoading";
 import { ConnectionEditorShell } from "./ConnectionEditorFloat";
@@ -20,6 +21,7 @@ import { useEffectiveGenerationParameters } from "../../hooks/use-effective-gene
 // Full-Page Connection Editor
 // Click a connection → opens this editor (like presets/characters)
 import { useState, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import { useMutation } from "@tanstack/react-query";
 import { useUIStore } from "../../stores/ui.store";
 import {
   useConnection,
@@ -32,6 +34,7 @@ import {
   useTestVideoGeneration,
   useTestEmbedding,
   useDiagnoseClaudeSubscription,
+  useClaudeCodeStatus,
   useModelParameterCapabilities,
   useSaveConnectionDefaults,
   useConnectionModels,
@@ -84,6 +87,7 @@ import { groupModelsByAccount } from "../../lib/connection-groups";
 import { BrandMark, ProviderIcon } from "./ProviderIcon";
 import { useBuiltinEmbeddingOption } from "./BuiltinEmbeddingDetail";
 import { SubscriptionUsageWidget } from "./SubscriptionUsageWidget";
+import { ClaudeCodeNotice } from "./ClaudeCodeNotice";
 import { priceBadge } from "./CostBadge";
 import { HelpTooltip } from "../ui/HelpTooltip";
 import { PickerChevron, useFieldWindow } from "../ui/PickerField";
@@ -459,6 +463,7 @@ export function ConnectionEditor({
   const testEmbedding = useTestEmbedding();
   const diagnoseClaudeSubscription = useDiagnoseClaudeSubscription();
   const saveConnectionDefaults = useSaveConnectionDefaults();
+  const voiceForModel = useMutation({ mutationFn: voiceForEditedModel });
   const { data: allConnections } = useConnections();
   const { data: allPresets } = usePresets();
 
@@ -512,6 +517,7 @@ export function ConnectionEditor({
 
   const editorBusy =
     isLoading ||
+    voiceForModel.isPending ||
     updateConnection.isPending ||
     saveConnectionDefaults.isPending ||
     testConnection.isPending ||
@@ -523,7 +529,7 @@ export function ConnectionEditor({
     onBusyChange?.(editorBusy);
   }, [editorBusy, onBusyChange]);
   const setConnectionSaving = useUIStore((s) => s.setConnectionSaving);
-  const saving = updateConnection.isPending || saveConnectionDefaults.isPending;
+  const saving = voiceForModel.isPending || updateConnection.isPending || saveConnectionDefaults.isPending;
   useEffect(
     () => markEditor(savingEditors, editorKey, saving, setConnectionSaving),
     [saving, editorKey, setConnectionSaving],
@@ -1281,6 +1287,18 @@ export function ConnectionEditor({
       if (!isMediaProvider) delete payload.baseUrl;
     }
     try {
+      // Looked up before anything is saved, so a voice list that does not load leaves the saved Model as it was.
+      if (isAudioProvider && conn) {
+        payload.audioVoice = await voiceForModel.mutateAsync({
+          saved: conn as ConnectionRowData,
+          edited: {
+            model: normalizedModel,
+            baseUrl: baseUrlValidation.value,
+            audioSource: localAudioSource,
+            audioVoice: localAudioVoice,
+          },
+        });
+      }
       // Persist media/default parameters first. The main connection save runs
       // last so its query refresh cannot race in an older defaults snapshot.
       if (!isMediaProvider) {
@@ -1431,6 +1449,7 @@ export function ConnectionEditor({
     selectedVideoProvider,
     selectedVideoDefaultsService,
     localVideoDefaults,
+    voiceForModel,
     updateConnection,
     saveConnectionDefaults,
     conn,
@@ -2035,6 +2054,10 @@ export function ConnectionEditor({
   const supportsDirectEmbeddingConfig = providerSupportsDirectEmbeddingConfig(localProvider);
   // The server embeds with the Embedding Connection's own model when it has one, else with the one typed here.
   const builtinEmbeddingOption = useBuiltinEmbeddingOption(localEmbeddingConnectionId);
+  // In the desktop app the Claude Code notice offers a Sign in button, so the steps below point at it.
+  const claudeSignInOffered = !!useClaudeCodeStatus(isClaudeSubscriptionProvider).data?.signIn;
+  // A key of the connection's own bills the API, so the connection needs no login.
+  const connectionHasKey = accountLinked ? !!linkedAccount?.hasApiKey : !!conn?.apiKeyEncrypted;
   const canTestEmbedding =
     !!localEmbeddingModel.trim() ||
     localEmbeddingConnectionId === LOCAL_SIDECAR_CONNECTION_ID ||
@@ -2174,6 +2197,12 @@ export function ConnectionEditor({
   const standardTestSection = (
     <div className="space-y-3 border-t border-[var(--border)] pt-4">
       <h3 className="text-sm font-semibold">{localizeUi("ui.connections.connectioneditor.connectionTests")}</h3>
+      {isClaudeSubscriptionProvider && (
+        <ClaudeCodeNotice
+          active={testConnection.isPending || testMessageStartedAt !== null || diagnoseClaudeSubscription.isPending}
+          connectionHasKey={connectionHasKey}
+        />
+      )}
       <div className="flex gap-2">
         {/* A chat Model of a Connection is tested on its card; only a Model with its own endpoint tests here. A
             Decision Model always does: only this Test reports an answer slower than its time limit. */}
@@ -3110,8 +3139,14 @@ export function ConnectionEditor({
                   <code className="rounded bg-[var(--secondary)] px-1">{"npm i -g @anthropic-ai/claude-code"}</code>
                 </li>
                 <li>
-                  {localizeUi("ui.connections.connectioneditor.signInOnce")}{" "}
-                  <code className="rounded bg-[var(--secondary)] px-1">{"claude login"}</code>
+                  {claudeSignInOffered ? (
+                    t("connections.claudeCode.signIn.editorHint")
+                  ) : (
+                    <>
+                      {localizeUi("ui.connections.connectioneditor.signInOnce")}{" "}
+                      <code className="rounded bg-[var(--secondary)] px-1">{"claude login"}</code>
+                    </>
+                  )}
                 </li>
                 <li>{localizeUi("ui.connections.connectioneditor.apiKeyAndBaseUrlAreNotRequiredFor")}</li>
               </ol>

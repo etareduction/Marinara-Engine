@@ -23,6 +23,13 @@ export class AppError<C extends AppErrorCode = AppErrorCode> extends Error {
   }
 }
 
+/** Keep the transport failure out of the public reply and its stack out of the request log. */
+export class CatalogUnreachableError extends AppError<"catalog_unreachable"> {
+  constructor(readonly reason: string) {
+    super(503, "catalog_unreachable", "The agent catalog can’t be reached. Installed agents keep working.", {});
+  }
+}
+
 /** The `{ code, params }` an AppError adds to a reply body; empty for any other error. For routes that send
  *  their own error reply instead of throwing to the handler. */
 export function appErrorFields(error: unknown): { code?: AppErrorCode; params?: AppErrorParamsByCode[AppErrorCode] } {
@@ -42,5 +49,23 @@ export class GenerationTimeoutError extends AppError<"generation_timeout"> {
       ...(details.setting ? { setting: details.setting } : {}),
     });
     this.name = "GenerationTimeoutError";
+  }
+}
+
+/**
+ * A feature this device does not have (#11270): the phone build's off switches throw it (through
+ * platform-web/not-available.ts). The error handler answers it with 501, its message and its code, so a client can
+ * tell it from a failure. A computer never throws it, so the callers that let it through change nothing there.
+ */
+export const NOT_AVAILABLE_ON_DEVICE = "ERR_NOT_AVAILABLE_ON_DEVICE";
+
+export class NotAvailableOnDeviceError extends Error {
+  readonly code = NOT_AVAILABLE_ON_DEVICE;
+  readonly feature: string;
+
+  constructor(feature: string) {
+    super(`${feature} is not available on this device.`);
+    this.name = "NotAvailableOnDeviceError";
+    this.feature = feature;
   }
 }
